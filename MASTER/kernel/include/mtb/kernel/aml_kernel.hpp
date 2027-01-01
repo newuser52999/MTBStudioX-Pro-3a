@@ -30,10 +30,12 @@ struct GridKeyHash {
 class AmlService {
 public:
   // cache_bytes = 0 disables caching of grid results.
+  // Queued jobs hold the cache through a shared_ptr, so destroying the service
+  // before its jobs run is safe.
   AmlService(Kernel &k, std::size_t cache_bytes = 0)
-      : k_(k), cache_(cache_bytes, [](const GridKey &key, const math10::GridResult &r) {
+      : k_(k), cache_(std::make_shared<Cache>(cache_bytes, [](const GridKey &key, const math10::GridResult &r) {
           return sizeof(GridKey) + key.rhs.size() * 8 + r.values.size() * 8 + r.method.size() + r.error.size() + 64;
-        }), caching_(cache_bytes > 0) {}
+        })), caching_(cache_bytes > 0) {}
 
   Ticket<math10::Result> module(unsigned id, math10::Values args, Priority p = Priority::Interactive, Options o = {}) {
     return k_.submit(p, [id, a = std::move(args)] { return math10::run(id, a); }, o);
@@ -43,22 +45,24 @@ public:
                                   math10::GridMethod m = math10::GridMethod::MatrixFree,
                                   Priority p = Priority::Background, Options o = {}) {
     if (o.memory_estimate == 0) o.memory_estimate = rhs.size() * sizeof(double) * 12; // CSR + Krylov vectors
-    return k_.submit(p, [this, nx, ny, nz, m, b = std::move(rhs)]() mutable {
-      if (!caching_) return math10::grid(nx, ny, nz, b, m);
+    std::shared_ptr<Cache> cache = caching_ ? cache_ : nullptr;
+    return k_.submit(p, [cache, nx, ny, nz, m, b = std::move(rhs)]() mutable {
+      if (!cache) return math10::grid(nx, ny, nz, b, m);
       GridKey key{nx, ny, nz, int(m), std::move(b)};
-      if (auto hit = cache_.get(key)) return *hit;
+      if (auto hit = cache->get(key)) return *hit;
       auto r = math10::grid(nx, ny, nz, key.rhs, m);
-      if (r.ok) cache_.put(key, r);
+      if (r.ok) cache->put(key, r);
       return r;
     }, o);
   }
 
-  void invalidate() { cache_.invalidate_all(); }
-  CacheStats cache_stats() const { return cache_.stats(); }
+  void invalidate() { cache_->invalidate_all(); }
+  CacheStats cache_stats() const { return cache_->stats(); }
 
 private:
+  using Cache = BoundedCache<GridKey, math10::GridResult, GridKeyHash>;
   Kernel &k_;
-  BoundedCache<GridKey, math10::GridResult, GridKeyHash> cache_;
+  std::shared_ptr<Cache> cache_;
   bool caching_;
 };
 

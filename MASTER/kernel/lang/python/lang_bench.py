@@ -43,13 +43,17 @@ def main():
     out = (ctypes.c_double * 4)(); n = ctypes.c_size_t(); x = ctypes.c_double()
     run = lib.mtb_hm_run
     if mode == 'startup':
-        x.value = 0.5; run(9, ctypes.byref(x), 1, out, 4, ctypes.byref(n))
+        x.value = 0.5
+        if run(9, ctypes.byref(x), 1, out, 4, ctypes.byref(n)) != 1: sys.exit(3)
         row('startup_call', 0, 0, '-', out[0], out[1]); return
     batch = 10000
+    bad = [0]
     def calls():
         for i in range(batch):
-            x.value = i * 1e-4; run(9, ctypes.byref(x), 1, out, 4, ctypes.byref(n))
+            x.value = i * 1e-4
+            if run(9, ctypes.byref(x), 1, out, 4, ctypes.byref(n)) != 1: bad[0] += 1
     cm, cp = stats(10, calls)
+    if bad[0]: sys.exit(f'mtb_hm_run failed {bad[0]} times')
     row('call_mod9', cm / batch, cp / batch, 'ns/call', out[0], out[1])
     v = data(10_000_000)
     buf = (ctypes.c_double * len(v)).from_buffer(v)  # zero-copy view

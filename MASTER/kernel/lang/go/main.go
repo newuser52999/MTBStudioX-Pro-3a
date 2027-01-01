@@ -72,21 +72,30 @@ func main() {
 	var n C.size_t
 	if mode == "startup" {
 		x := 0.5
-		C.mtb_hm_run(9, (*C.double)(unsafe.Pointer(&x)), 1, (*C.double)(unsafe.Pointer(&out[0])), 4, &n)
+		if C.mtb_hm_run(9, (*C.double)(unsafe.Pointer(&x)), 1, (*C.double)(unsafe.Pointer(&out[0])), 4, &n) != 1 {
+			os.Exit(3)
+		}
 		row("startup_call", 0, 0, "-", out[0], out[1])
 		return
 	}
 	batch := 10000
 	sink := 0.0
+	bad := 0
 	xs := make([]float64, 1)
 	cm, cp := stats(30, func() {
 		for i := 0; i < batch; i++ {
 			xs[0] = float64(i) * 1e-4
-			C.mtb_hm_run(9, (*C.double)(unsafe.Pointer(&xs[0])), 1, (*C.double)(unsafe.Pointer(&out[0])), 4, &n)
+			if C.mtb_hm_run(9, (*C.double)(unsafe.Pointer(&xs[0])), 1, (*C.double)(unsafe.Pointer(&out[0])), 4, &n) != 1 {
+				bad++
+			}
 			sink += out[1]
 		}
 	})
 	_ = sink
+	if bad != 0 {
+		fmt.Fprintln(os.Stderr, "mtb_hm_run failed", bad)
+		os.Exit(3)
+	}
 	row("call_mod9", cm/float64(batch), cp/float64(batch), "ns/call", out[0], out[1])
 	v := data(10_000_000)
 	var r C.mtb_dd

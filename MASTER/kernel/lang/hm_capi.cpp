@@ -19,6 +19,7 @@ int mtb_hm_abi_version(void) { return 1; }
 int mtb_hm_run(unsigned id, const double *args, size_t n_args, double *out, size_t cap, size_t *n_out) {
   if (!n_out || (n_args && !args) || (cap && !out)) return -2;
   try {
+    last_error.clear();
     auto r = mtb::math10::run(id, mtb::math10::Values(args, args + n_args));
     if (!r.ok) { last_error = r.error; *n_out = 0; return 0; }
     *n_out = r.values.size();

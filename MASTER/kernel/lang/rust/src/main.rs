@@ -46,20 +46,22 @@ fn main() {
     let mut n = 0usize;
     if mode == "startup" {
         let x = 0.5f64;
-        unsafe { mtb_hm_run(9, &x, 1, out.as_mut_ptr(), 4, &mut n) };
+        assert_eq!(unsafe { mtb_hm_run(9, &x, 1, out.as_mut_ptr(), 4, &mut n) }, 1);
         row("startup_call", 0., 0., "-", out[0], out[1]);
         return;
     }
     let batch = 10000usize;
     let mut sink = 0.0;
+    let mut bad = 0u32;
     let (cm, cp) = stats(30, || {
         for i in 0..batch {
             let x = i as f64 * 1e-4;
-            unsafe { mtb_hm_run(9, &x, 1, out.as_mut_ptr(), 4, &mut n) };
+            bad += (unsafe { mtb_hm_run(9, &x, 1, out.as_mut_ptr(), 4, &mut n) } != 1) as u32;
             sink += out[1];
         }
     });
     std::hint::black_box(sink);
+    assert_eq!(bad, 0, "mtb_hm_run failed");
     row("call_mod9", cm / batch as f64, cp / batch as f64, "ns/call", out[0], out[1]);
     let v = data(10_000_000);
     let mut r = Dd::default();

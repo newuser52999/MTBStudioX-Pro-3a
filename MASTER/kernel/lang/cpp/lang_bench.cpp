@@ -52,12 +52,14 @@ int main(int argc, char **argv) {
                 (unsigned long long)bits(hi), (unsigned long long)bits(lo));
   };
   double out[4]; size_t n = 0;
-  if (mode == "startup") { const double x0 = 0.5; mtb_hm_run(9, &x0, 1, out, 4, &n); row("startup_call", 0, 0, "-", out[0], out[1]); return 0; }
+  if (mode == "startup") { const double x0 = 0.5; if (mtb_hm_run(9, &x0, 1, out, 4, &n) != 1) return 3; row("startup_call", 0, 0, "-", out[0], out[1]); return 0; }
   volatile double sink = 0;
+  int bad = 0;
   const int batch = 10000;
   auto [cm, cp] = stats(30, [&] {
-    for (int i = 0; i < batch; ++i) { const double x = i * 1e-4; mtb_hm_run(9, &x, 1, out, 4, &n); sink = sink + out[1]; }
+    for (int i = 0; i < batch; ++i) { const double x = i * 1e-4; bad += mtb_hm_run(9, &x, 1, out, 4, &n) != 1; sink = sink + out[1]; }
   });
+  if (bad) { std::fprintf(stderr, "mtb_hm_run failed %d times\n", bad); return 3; }
   row("call_mod9", cm / batch, cp / batch, "ns/call", out[0], out[1]);
   const auto v = data(10'000'000);
   mtb_dd r{};

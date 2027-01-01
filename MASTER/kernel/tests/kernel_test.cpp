@@ -63,26 +63,28 @@ static void cancel_while_queued() {
 }
 
 static void overload_policy() {
+  // Two workers: worker 0 takes FrameCritical only, worker 1 takes the rest.
   Config c = on(2); c.capacity[1] = 2; c.capacity[2] = 2; c.capacity[0] = 1;
   Kernel k(c);
   std::atomic<bool> release{false};
   auto block = [&] { while (!release) std::this_thread::sleep_for(1ms); return 0; };
   std::vector<Ticket<int>> keep;
-  for (int i = 0; i < 2; ++i) keep.push_back(k.submit(Priority::Interactive, block)); // occupy both workers
+  keep.push_back(k.submit(Priority::Interactive, block)); // occupies worker 1
   std::this_thread::sleep_for(20ms);
-  for (int i = 0; i < 2; ++i) keep.push_back(k.submit(Priority::Interactive, block)); // fill queue
+  for (int i = 0; i < 2; ++i) keep.push_back(k.submit(Priority::Interactive, block)); // fill queue (2)
   auto rej = k.submit(Priority::Interactive, [] { return 1; });
   CHECK(rej.wait() == Status::Rejected);
   Options inl; inl.overflow = Overflow::RunInline;
   CHECK(k.submit(Priority::Interactive, [] { return 2; }, inl).get() == 2);
+  keep.push_back(k.submit(Priority::FrameCritical, block)); // occupies worker 0
+  std::this_thread::sleep_for(20ms);
+  keep.push_back(k.submit(Priority::FrameCritical, block)); // fills FrameCritical queue (1)
   // Frame-critical overflow is never rejected: it runs on the caller.
-  auto fc1 = k.submit(Priority::FrameCritical, block);
   const auto caller = std::this_thread::get_id();
-  auto fc2 = k.submit(Priority::FrameCritical, [&] { return int(std::this_thread::get_id() == caller); });
-  CHECK(fc2.get() == 1);
+  auto fc = k.submit(Priority::FrameCritical, [&] { return int(std::this_thread::get_id() == caller); });
+  CHECK(fc.get() == 1);
   release = true;
-  for (auto &t : keep) t.wait();
-  fc1.wait();
+  for (auto &t : keep) CHECK(t.wait() == Status::Ok);
   CHECK(k.stats().rejected == 1);
 }
 

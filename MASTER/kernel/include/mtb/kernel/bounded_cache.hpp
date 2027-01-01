@@ -41,7 +41,8 @@ public:
     if (auto it = map_.find(k); it != map_.end()) erase(it);
     while (!lru_.empty() && bytes_ + b > limit_) { erase(map_.find(lru_.back().key)); ++s_.evictions; }
     lru_.push_front(Entry{k, std::move(v), b, gen_});
-    map_.emplace(k, lru_.begin());
+    try { map_.emplace(k, lru_.begin()); }
+    catch (...) { lru_.pop_front(); throw; } // keep list and map in step
     bytes_ += b;
     return true;
   }
