@@ -15,16 +15,21 @@ static int failures = 0, checks = 0;
 #define CHECK(c) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
 static Config on(unsigned n) { Config c; c.enabled = true; c.workers = n; return c; }
 
-// D1: stats() while jobs are in flight must not race (TSan).
+// D1: stats() while jobs are queued must not race (TSan). Second review: the
+// first version of this check did not catch the old race; this one does
+// (queue_high_water is written on every enqueue while stats() polls it).
 static void d1_stats_race() {
   Kernel k(on(2));
   std::atomic<bool> stop{false};
-  std::thread poll([&] { while (!stop) (void)k.stats().queue_high_water[1]; });
-  std::vector<Ticket<int>> t;
-  for (int i = 0; i < 2000; ++i) t.push_back(k.submit(Priority::Interactive, [i] { return i; }, {Clock::time_point::max(), {}, Overflow::RunInline, 0}));
-  for (auto &x : t) x.wait();
+  std::atomic<unsigned long> seen{0};
+  std::thread poll([&] { while (!stop) seen += k.stats().queue_high_water[1]; });
+  for (int r = 0; r < 50; ++r) {
+    std::vector<Ticket<int>> t;
+    for (int i = 0; i < 200; ++i) t.push_back(k.submit(Priority::Interactive, [i] { return i; }, {Clock::time_point::max(), {}, Overflow::RunInline, 0}));
+    for (auto &x : t) x.wait();
+  }
   stop = true; poll.join();
-  CHECK(k.stats().completed == 2000);
+  CHECK(k.stats().completed == 10000);
 }
 
 // D2: a throwing combine must not leave chunk jobs using a dead chunk functor.
@@ -167,12 +172,61 @@ static void d11_misc() {
   CHECK(mtb_hm_run(99, &x, 1, out, 2, &n) == 0 && std::strlen(mtb_hm_last_error()) > 0);
   CHECK(mtb_hm_run(9, &x, 1, out, 2, &n) == 1 && std::strlen(mtb_hm_last_error()) == 0);
   CHECK(mtb_hm_run(9, &x, 1, out, 1, &n) == -1 && n == 2);
-  CHECK(mtb_hm_run(9, nullptr, 1, out, 2, &n) == -2);
+  CHECK(mtb_hm_run(99, &x, 1, out, 2, &n) == 0);
+  CHECK(mtb_hm_run(9, nullptr, 1, out, 2, &n) == -2 && std::strcmp(mtb_hm_last_error(), "invalid pointer") == 0); // N5
+}
+
+// N1: a worker-initiated shutdown must not join a peer that waits on it.
+static void n1_worker_shutdown_no_deadlock() {
+  Kernel k(on(2));
+  auto fc = std::make_shared<Ticket<int>>();
+  std::atomic<bool> have{false};
+  auto ia = k.submit(Priority::Interactive, [&] { while (!have) std::this_thread::sleep_for(1ms); return fc->wait() == Status::Ok ? 1 : 0; });
+  std::this_thread::sleep_for(20ms);
+  *fc = k.submit(Priority::FrameCritical, [&] { std::this_thread::sleep_for(10ms); k.shutdown(); return 7; });
+  have = true;
+  auto s = fc->wait_for(3s);
+  CHECK(s && *s == Status::Ok);
+  auto s2 = ia.wait_for(3s);
+  CHECK(s2 && *s2 == Status::Ok && ia.get() == 1);
+  CHECK(!k.enabled()); // N4: shutdown from a worker disables the kernel at once
+}
+
+// N2: A -> B -> A nesting across kernels must complete.
+static void n2_cross_kernel_nesting() {
+  Kernel a(on(1)), b(on(1));
+  auto t = a.submit(Priority::Interactive, [&] {
+    return int(b.submit(Priority::Interactive, [&] { return int(a.submit(Priority::Interactive, [] { return 0; }).wait()); }).wait());
+  });
+  auto s = t.wait_for(3s);
+  CHECK(s && *s == Status::Ok && Status(t.get()) == Status::Ok);
+}
+
+// N3: with two workers, a job waiting on a later-submitted job must complete.
+static void n3_dependency_two_workers() {
+  Kernel k(on(2));
+  auto A = std::make_shared<Ticket<int>>();
+  std::atomic<bool> have{false};
+  auto B = k.submit(Priority::Interactive, [&] { while (!have) std::this_thread::sleep_for(1ms); return A->get() + 1; });
+  std::this_thread::sleep_for(20ms);
+  *A = k.submit(Priority::Interactive, [] { return 41; });
+  have = true;
+  auto s = B.wait_for(3s);
+  CHECK(s && *s == Status::Ok && B.get() == 42);
+}
+
+// N6: the chunk cap bounds job records.
+static void n6_chunk_cap() {
+  Kernel k(on(2));
+  CHECK(Kernel::max_reduce_chunks <= (std::size_t(1) << 16));
+  auto [st, r] = k.deterministic_reduce(Kernel::max_reduce_chunks + 1, 1, size_t(0), [](size_t, size_t) { return size_t(1); }, std::plus<size_t>());
+  CHECK(st == Status::Rejected && r == 0);
 }
 
 int main() {
   d1_stats_race(); d2_reduce_unwind(); d3_grain_overflow(); d4_admission(); d5_shutdown_from_worker();
   d6_frame_protected(); d7_stats_after_wait(); d8_cross_kernel(); d10_service_lifetime(); d11_misc();
+  n1_worker_shutdown_no_deadlock(); n2_cross_kernel_nesting(); n3_dependency_two_workers(); n6_chunk_cap();
   std::printf("kernel_regression_test: %d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

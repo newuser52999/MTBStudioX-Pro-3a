@@ -17,9 +17,9 @@ long mtb_hm_cxx_standard(void) { return __cplusplus; }
 int mtb_hm_abi_version(void) { return 1; }
 
 int mtb_hm_run(unsigned id, const double *args, size_t n_args, double *out, size_t cap, size_t *n_out) {
-  if (!n_out || (n_args && !args) || (cap && !out)) return -2;
+  last_error.clear(); // every call starts clean, including the -2 path (review N5)
+  if (!n_out || (n_args && !args) || (cap && !out)) { last_error = "invalid pointer"; return -2; }
   try {
-    last_error.clear();
     auto r = mtb::math10::run(id, mtb::math10::Values(args, args + n_args));
     if (!r.ok) { last_error = r.error; *n_out = 0; return 0; }
     *n_out = r.values.size();

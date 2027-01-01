@@ -15,12 +15,12 @@ Ryzen AI 9 HX 470 / Radeon 890M / XDNA 2. Windows, DirectX 12, Vulkan, HIP and N
 | Area | Status | Evidence |
 |---|---|---|
 | README baseline (before and after changes) | **Completed** | AML 20/20 (max abs err 2.509e-14), 6/6 adapter tests, 15/15 decimal, 6 profiles; identical hashes before and after |
-| Opt-in kernel (worker budget, bounded queues, frame priority, cancellation, deadlines, overload, failure capture, memory admission, deterministic reduce, bounded cache) | **Completed (Linux)** | `kernel_test` 159/159, `kernel_regression_test` 24/24 on g++-14 and clang 18, C++20 and C++26; clean under TSan (8×) and ASan/UBSan (3×); 30 repeated plain runs without failure |
-| Frame protection under background load | **Completed (Linux, synthetic 120 Hz loop)** | 0 hitches with the kernel vs 6–15 per 5 s with one thread per job (§4) |
+| Opt-in kernel (worker budget, bounded queues, frame priority, cancellation, deadlines, overload, failure capture, memory admission, deterministic reduce, bounded cache) | **Completed (Linux)** | `bash MASTER/kernel/run_checks.sh`: `kernel_test` 159/159 and `kernel_regression_test` 32/32 on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan, 3 repeats each; the C++17 build must fail, and does |
+| Frame protection under background load | **Completed (Linux, synthetic 120 Hz loop)** | 0 hitches with the kernel vs 10–15 per 5 s with one thread per job (§4) |
 | C++20 / C++26 / Rust / Go / Python | **Completed (Linux)** | bit-identical results in all 28 comparable rows (§5) |
 | HM 2.5 below 2^-10,000,000 (offline) | **Completed for 8 cases** | independent GMP/MPFR check; §6 |
-| Independent review | **Completed, 11 defects found and fixed** | each fix has a regression check (§8) |
-| Second independent review of the fixes | see PR description | |
+| Independent review, round 1 | **Completed: 11 defects found and fixed** | each fix has a regression check (§8) |
+| Independent review, round 2 (of the fixes) | **Completed: 3 deadlocks (N1–N3) and 5 minor issues found and fixed; D1 check strengthened; D9 check automated** | §8 |
 | Windows 11 build, DX12/Vulkan/HIP, NPU, Radeon 890M, real frame/audio/input threads | **Blocked** (no hardware or Windows here) | §10 |
 | Integration into the desktop app / MASTER scheduler | **Proposed** | §11 |
 
@@ -74,6 +74,8 @@ Headers: `include/mtb/kernel/adaptive_kernel.hpp`, `bounded_cache.hpp`, `aml_ker
 * **Queues:** FrameCritical / Interactive / Background, each bounded (64/256/1024). With two
   or more workers, worker 0 runs **FrameCritical only**. FrameCritical is never rejected:
   if its queue is full it runs on the caller.
+* **Waiting:** on a worker thread, `Ticket::wait()` runs the awaited job itself if it has not
+  started, so jobs that depend on other jobs cannot deadlock on busy or reserved workers.
 * **Cancellation:** `std::stop_token`, checked at submit and at dequeue. A running job must
   poll its own token. Deadlines are checked at dequeue.
 * **Overload:** Reject or RunInline per job. Background memory admission counts estimates
@@ -129,15 +131,15 @@ Across the 20 modules clang 18 is 3–21 % faster than g++-14 on 14 of them; it 
 All solves reach a relative residual below 1e-9. On this CPU AMG is the slowest at every size
 (2–2.5×). The solver code is unchanged; choosing which solver to route to is left to the maths owner (ChatGPT).
 
-### Frame impact (120 Hz frame loop doing real AML calls; background = continuous 32³ grid solves; 3 runs × 5 s each)
+### Frame impact (120 Hz frame loop doing real AML calls; background = continuous 32³ grid solves; 3 runs × 5 s each, final code)
 
 | Mode | Frame p99 interval (µs) | Hitches >12.5 ms | Background solves / 5 s | Peak RSS |
 |---|---|---|---|---|
-| none | 8 439–8 443 | 0 | 0 | 3.9 MB |
-| one thread per job (BackgroundJob pattern, 4 in flight) | 13 216–15 234 | 6–11 | 236–268 | 13.6 MB |
-| existing `submit_grid` (single slot) | 8 450–8 464 | 0 | 140–141 | 7.0 MB |
-| kernel, 1 worker | 8 453–8 467 | 0 | 133–141 | 8.4 MB |
-| kernel, 2 workers | 8 456–8 463 | 0 | 134–140 | 8.2 MB |
+| none | 8 432–8 466 | 0 | 0 | 3.8–3.9 MB |
+| one thread per job (BackgroundJob pattern, 4 in flight) | 12 901–15 226 | 10–15 | 240–259 | 13.3–13.5 MB |
+| existing `submit_grid` (single slot) | 8 438–8 453 | 0 | 137–139 | 6.7–6.9 MB |
+| kernel, 1 worker | 8 451–8 487 | 0 | 136–139 | 8.2 MB |
+| kernel, 2 workers | 8 446–8 485 | 0 | 134–141 | 8.0–8.2 MB |
 
 One thread per job gets about 1.8× the background throughput, but it takes that from the frame
 thread's core and causes visible hitches. The kernel keeps the frame interval the same as with
@@ -246,6 +248,26 @@ found 11 defects. I fixed all of them, each with a check in `tests/kernel_regres
 | D10 | `AmlService` job captured `this` | cache held by `shared_ptr` in the job |
 | D11 | `wait_for(max)`, double `take()`, empty ticket, shutdown window, C ABI `last_error`, callers ignoring return codes | each handled; callers check return codes |
 
+The second review (a new reviewer, working from the pushed branch) confirmed that D1–D11 are fixed, and that
+every check except D1's fails on the old code. It then found new defects introduced by the fixes:
+
+| # | Defect | Fix | Check |
+|---|---|---|---|
+| N1 | `shutdown()` from a worker joined a peer that was waiting on it → deadlock | from a worker, shutdown cancels and signals only; non-worker callers and the destructor join | `n1_worker_shutdown_no_deadlock` |
+| N2 | A→B→A nesting across kernels deadlocked after D8 | blocking waits on worker threads **help**: a not-yet-started job is claimed and run by the waiter (exactly-once claim) | `n2_cross_kernel_nesting` |
+| N3 | with 2 workers, a job waiting on a later job deadlocked after D6 | same help-while-waiting mechanism | `n3_dependency_two_workers` |
+| N4 | shutdown comment overstated; `enabled()` stayed true | `enabled()` false as soon as shutdown starts; comment corrected | in N1 check |
+| N5 | C ABI kept a stale error on the −2 path | cleared at entry; −2 sets "invalid pointer" | `d11_misc` |
+| N6 | chunk cap 2^22 allowed ~800 MB | cap 2^16 (~20 MB of job records) | `n6_chunk_cap` |
+| N7 | reservation leak if enqueue throws (by reading) | enqueue failure drops the job and releases | by reading |
+| N8 | NaN `wait_for` | NaN behaves as `wait()` | by reading |
+| D1 check | did not catch the old race | rewritten on the reviewer's pattern (TSan flags the old code 3/3) | `d1_stats_race` |
+| D9 check | not automated | `run_checks.sh` requires the C++17 build to fail | `run_checks.sh` |
+
+Against the round-1 header, the new regression test deadlocks and is killed by the timeout (`run_checks.sh` counts that as a failure); against the final header it passes.
+Non-worker threads, such as the frame thread, never run other jobs while waiting. Only worker threads help, so a
+FrameCritical job that blocks on a Background ticket may run that Background job on worker 0; that is the caller's choice.
+
 Also found while benchmarking, and guarded against: the Rust native loop had been hoisted out of
 the timing loop (it read 0 ms). `accuracy.py` now fails any non-positive timing.
 
@@ -275,5 +297,5 @@ the timing loop (it read 0 ms). `accuracy.py` now fails any non-positive timing.
 3. Submit per-frame maths as `Priority::FrameCritical` with a deadline, and AI/batch work as
    `Background` with a `memory_estimate` and `memory_in_use = []{ return UmaMemoryBudget::global().current(); }`.
 4. Foreign languages link `libmtb_hm.so` (built by `lang/build_libs.sh`) through `hm_capi.cpp`; the caller owns all buffers.
-5. Run `kernel_test` and `kernel_regression_test` (and `build.sh` with TSan) in CI before enabling the flag by default.
+5. Run `bash MASTER/kernel/run_checks.sh` in CI before enabling the flag by default.
 6. Rollback: unset `MTB_ADAPTIVE_KERNEL`, or revert the branch (changes are confined to `MASTER/kernel/`).
