@@ -157,6 +157,8 @@ struct Core {
   Stats stats;
   std::atomic<std::size_t> reserved{0};
   std::atomic<std::uint64_t> helped{0}; // jobs claimed by a helping waiter (purge trigger)
+  std::atomic<int> workers{0};          // worker threads serving this kernel
+  std::atomic<int> blocked{0};          // of those, currently blocked in Ticket::wait()
   void bump(std::uint64_t Stats::*f) { std::lock_guard l(m); ++(stats.*f); }
   void release(std::size_t n) { if (n) reserved.fetch_sub(n); }
 };
@@ -165,17 +167,30 @@ struct Core {
 // thread is queued, not nested. Dependency release and failure propagation go
 // through here, so a 100000-long chain uses constant stack.
 struct Trampoline {
+  using Queue = std::deque<std::function<void()>>;
+  static Queue *&active() { thread_local Queue *q = nullptr; return q; }
   static void run(std::function<void()> f) {
-    thread_local std::deque<std::function<void()>> *active = nullptr;
-    if (active) { active->push_back(std::move(f)); return; }
-    std::deque<std::function<void()>> q;
-    active = &q;
-    struct Reset { ~Reset() { active = nullptr; } } reset;
+    if (auto *q = active()) { q->push_back(std::move(f)); return; }
+    Queue q;
+    active() = &q;
+    struct Reset { ~Reset() { active() = nullptr; } } reset;
     q.push_back(std::move(f));
     while (!q.empty()) {
       auto g = std::move(q.front());
       q.pop_front();
       try { g(); } catch (...) {} // callbacks report through tickets, never throw out
+    }
+  }
+  // Runs callbacks this thread has deferred (from inside a running callback)
+  // until done() holds. Used before a thread blocks in Ticket::wait(): nobody
+  // else would ever run them (review: a disabled-kernel job that waited on a
+  // submit_after ticket registered inside it blocked forever).
+  template <class Done> static void drain(Done done) {
+    auto *q = active();
+    while (q && !q->empty() && !done()) {
+      auto g = std::move(q->front());
+      q->pop_front();
+      try { g(); } catch (...) {}
     }
   }
 };
@@ -191,6 +206,11 @@ struct Claim {
   Clock::time_point deadline = Clock::time_point::max();
   std::atomic<std::thread::id> runner{}; // thread running the body (wait-cycle detection)
   std::atomic<Status> terminal{Status::Pending};
+  // submit_after jobs start unreleased: nothing may run them until every
+  // dependency has finished. Their dependencies are kept (guarded by cm) until
+  // release so a waiting worker can help those first.
+  std::atomic<bool> released{true};
+  std::vector<std::shared_ptr<Claim>> deps; // guarded by cm
   std::mutex cm;
   std::vector<std::function<void(Status)>> continuations; // guarded by cm
   bool fired = false;                                     // guarded by cm
@@ -204,7 +224,10 @@ struct Claim {
     signal(s);
     std::vector<std::function<void(Status)>> v;
     { std::lock_guard l(cm); fired = true; v.swap(continuations); }
-    for (auto &f : v) Trampoline::run([f = std::move(f), s] { f(s); });
+    for (auto &f : v) {
+      try { Trampoline::run([f, s] { f(s); }); }
+      catch (...) { try { f(s); } catch (...) {} } // could not queue (out of memory): run it here
+    }
   }
   // Calls f(terminal status) once this job has finished (at once if it has).
   void on_done(std::function<void(Status)> f) {
@@ -274,30 +297,16 @@ struct Unit {};
 // Identity of the kernel (its shared worker state) whose worker runs on this thread.
 inline thread_local const void *current_kernel = nullptr;
 inline thread_local int help_depth = 0;
+inline thread_local Core *current_core = nullptr; // Core of the kernel whose worker runs here
 // Nesting limit for helping. Stack safety is measured separately in bytes.
 inline constexpr int max_help_depth = 512;
-// Helping is refused when less than this much of the thread's stack remains
-// (a 4 KB-per-job chain overflowed 256 KB stacks at 60 jobs under the old
-// nesting-only cap). A helped job must fit in this margin.
-inline constexpr std::size_t min_help_stack = 128 * 1024;
 
-// Bytes of stack left below the current frame; SIZE_MAX when unknown. Uses
-// the frame address, not the address of a local: under AddressSanitizer
-// locals may live on a heap "fake stack" (an earlier version read 0 there and
-// refused every help). An address outside the thread's stack counts as unknown.
-inline const char *frame_address() noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-  return static_cast<const char *>(__builtin_frame_address(0));
-#else
-  volatile char here = 0;
-  return const_cast<const char *>(&here);
-#endif
-}
-inline std::size_t stack_left() noexcept {
+// Stack range of the calling thread (cached per thread); lo == nullptr when unknown.
+struct StackRange { const char *lo = nullptr, *hi = nullptr; };
+inline StackRange stack_range() noexcept {
 #if defined(__linux__)
-  struct Range { const char *lo = nullptr, *hi = nullptr; };
-  thread_local const Range r = [] {
-    Range x;
+  thread_local const StackRange r = [] {
+    StackRange x;
     pthread_attr_t a;
     if (pthread_getattr_np(pthread_self(), &a) == 0) {
       void *addr = nullptr; std::size_t sz = 0;
@@ -306,28 +315,77 @@ inline std::size_t stack_left() noexcept {
     }
     return x;
   }();
-  const char *f = frame_address();
-  if (!r.lo || f <= r.lo || f > r.hi) return SIZE_MAX;
-  return std::size_t(f - r.lo);
+  return r;
 #elif defined(_WIN32)
   ULONG_PTR lo = 0, hi = 0;
   GetCurrentThreadStackLimits(&lo, &hi); // unverified: no Windows build in this environment
-  const ULONG_PTR f = ULONG_PTR(frame_address());
-  if (f <= lo || f > hi) return SIZE_MAX;
-  return std::size_t(f - lo);
+  return {reinterpret_cast<const char *>(lo), reinterpret_cast<const char *>(hi)};
 #else
-  return SIZE_MAX;
+  return {};
 #endif
+}
+// Bytes of stack left below the caller's frame; SIZE_MAX when unknown. Not
+// inlined, so its own frame address lies below everything the caller has
+// used (review: an inlined version ignored the caller's own allocations). Uses
+// the frame address, not a local: under AddressSanitizer locals may live on a
+// heap "fake stack" (an earlier version read 0 there and refused every help).
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+inline std::size_t stack_left() noexcept {
+  const StackRange r = stack_range();
+#if defined(__GNUC__) || defined(__clang__)
+  const char *f = static_cast<const char *>(__builtin_frame_address(0));
+#else
+  volatile char here = 0;
+  const char *f = const_cast<const char *>(&here);
+#endif
+  if (!r.lo || f <= r.lo || f > r.hi) return SIZE_MAX;
+  return std::size_t(f - r.lo);
+}
+// Helping is refused when less than this much stack remains: a quarter of
+// the thread's stack, between 32 KB and 128 KB. (A fixed 128 KB refused a
+// 30-job chain of 4 KB jobs on 256 KB stacks that used to complete; the old
+// nesting-only cap crashed such stacks at 60 jobs.) A helped job must fit in
+// this margin.
+inline std::size_t min_help_stack() noexcept {
+  const StackRange r = stack_range();
+  if (!r.lo) return 128 * 1024;
+  const std::size_t q = std::size_t(r.hi - r.lo) / 4;
+  return std::clamp<std::size_t>(q, 32 * 1024, 128 * 1024);
 }
 
 enum class Help { Ran, Taken, Limited, NotWorker };
+inline bool help_limited() noexcept { return help_depth >= max_help_depth || stack_left() < min_help_stack(); }
 // On a worker thread, run a not-yet-started job instead of blocking on it.
+// An unreleased submit_after job is never run here; its dependencies are
+// helped instead (their completion releases it).
 inline Help help(Claim &c) {
   if (!current_kernel) return Help::NotWorker;
+  if (!c.released.load()) {
+    std::vector<std::shared_ptr<Claim>> d;
+    { std::lock_guard l(c.cm); d = c.deps; }
+    for (auto &x : d) {
+      if (!x || x->terminal.load() != Status::Pending) continue;
+      if (help_limited()) return Help::Limited;
+      struct Depth { Depth() { ++help_depth; } ~Depth() { --help_depth; } } g;
+      help(*x);
+    }
+    if (!c.released.load()) return Help::Taken; // a dependency is running elsewhere
+  }
   if (c.claimed.load()) return Help::Taken;
-  if (help_depth >= max_help_depth || stack_left() < min_help_stack) return Help::Limited;
+  if (help_limited()) return Help::Limited;
   struct Depth { Depth() { ++help_depth; } ~Depth() { --help_depth; } } d;
   return c.run(true) ? Help::Ran : Help::Taken;
+}
+// True if some worker of the job's kernel, other than this thread, is not
+// blocked in a wait and could still run it.
+inline bool job_kernel_has_free_worker(const Claim &c) noexcept {
+  if (!c.core) return false;
+  const int mine = current_core == c.core.get() ? 1 : 0;
+  return c.core->workers.load() - c.core->blocked.load() - mine > 0;
 }
 
 // Wait-for graph over threads: which job each blocked thread waits on.
@@ -335,7 +393,8 @@ inline Help help(Claim &c) {
 // registered atomically, so two threads cannot both miss the same cycle).
 class WaitGraph {
 public:
-  static WaitGraph &get() { static WaitGraph g; return g; }
+  // Never destroyed: worker threads joined late at process exit may still use it.
+  static WaitGraph &get() { static WaitGraph *g = new WaitGraph; return *g; }
   bool enter(const Claim *c) {
     const auto self = std::this_thread::get_id();
     std::lock_guard l(m_);
@@ -362,7 +421,9 @@ private:
 // Its own thread is never a kernel worker, so it can always join.
 class Reaper {
 public:
-  static Reaper &get() { static Reaper r; return r; }
+  // Never destroyed (no static destruction-order hazards with WaitGraph or
+  // with workers still running at exit). Threads left at exit end with the process.
+  static Reaper &get() { static Reaper *r = new Reaper; return *r; }
   void adopt(std::vector<std::jthread> &&v) {
     {
       std::lock_guard l(m_);
@@ -415,17 +476,36 @@ public:
   // header comment). The job itself is unaffected by a refused wait.
   Status wait() const {
     check();
-    const auto h = detail::help(*s_);
-    {
-      std::lock_guard l(s_->m);
-      if (s_->status != Status::Pending) return s_->status;
-    }
-    if (h == detail::Help::Limited && !s_->claimed.load()) return refuse();
+    auto done = [&] { std::lock_guard l(s_->m); return s_->status != Status::Pending; };
+    detail::Trampoline::drain(done); // callbacks this thread deferred: nobody else runs them
+    auto h = detail::help(*s_);
+    if (done()) return status();
+    const bool worker = h != detail::Help::NotWorker;
+    if (h == detail::Help::Limited && !s_->claimed.load() && !detail::job_kernel_has_free_worker(*s_)) return refuse();
     if (!detail::WaitGraph::get().enter(s_.get())) return refuse();
     struct Leave { ~Leave() { detail::WaitGraph::get().leave(); } } leave;
-    std::unique_lock l(s_->m);
-    s_->cv.wait(l, [&] { return s_->status != Status::Pending; });
-    return s_->status;
+    if (!worker) {
+      std::unique_lock l(s_->m);
+      s_->cv.wait(l, [&] { return s_->status != Status::Pending; });
+      return s_->status;
+    }
+    // Worker threads block in short slices and keep helping: the job may be
+    // released or queued later (a dependency finishing elsewhere), and then
+    // this thread may be the only one free to run it.
+    struct Blocked {
+      detail::Core *c = detail::current_core;
+      Blocked() { if (c) c->blocked.fetch_add(1); }
+      ~Blocked() { if (c) c->blocked.fetch_sub(1); }
+    } blocked;
+    for (;;) {
+      {
+        std::unique_lock l(s_->m);
+        if (s_->cv.wait_for(l, std::chrono::milliseconds(1), [&] { return s_->status != Status::Pending; })) return s_->status;
+      }
+      h = detail::help(*s_);
+      if (done()) return status();
+      if (h == detail::Help::Limited && !s_->claimed.load() && !detail::job_kernel_has_free_worker(*s_)) return refuse();
+    }
   }
   // Never helps and never refuses, so the timeout is honoured. NaN or >= ~100
   // years behaves as an unchecked blocking wait.
@@ -522,6 +602,7 @@ public:
       sh_->active = unsigned(threads_.size());
     }
     { std::lock_guard l(sh_->core->m); sh_->core->stats.workers = sh_->active; }
+    sh_->core->workers = int(sh_->active);
     sh_->cv.notify_all();
   }
   Kernel(const Kernel &) = delete;
@@ -552,6 +633,7 @@ public:
     }
     if (first) {
       { std::lock_guard l(sh_->core->m); sh_->core->stats.workers = 0; }
+      sh_->core->workers = 0;
       for (auto &d : drop) for (auto &j : d) j.c->drop(Status::Cancelled);
       for (auto &t : threads_) t.request_stop();
       sh_->cv.notify_all();
@@ -585,43 +667,54 @@ public:
     if (s->claimed.load()) return t; // rejected at admission
     for (auto &d : deps) if (!d) { s->drop(Status::Failed, "dependency: empty ticket"); return t; }
     struct Join {
-      std::atomic<std::size_t> left;
+      std::atomic<std::size_t> left{0};
       std::atomic<int> bad{int(Status::Ok)};
     };
-    auto j = std::make_shared<Join>();
-    j->left = deps.size() + 1; // +1 released below, after all registrations
-    std::weak_ptr<Shared> wk = sh_;
-    auto release = [j, s, wk, p](Status st) {
-      if (st != Status::Ok) { int ok = int(Status::Ok); j->bad.compare_exchange_strong(ok, int(st)); }
-      if (j->left.fetch_sub(1) != 1) return;
-      if (j->bad.load() != int(Status::Ok)) {
-        const std::string why = std::string("dependency ") + to_string(Status(j->bad.load()));
-        if (s->core) s->core->bump(&Stats::dependency_failed);
-        s->drop(Status::Failed, why.c_str());
-        return;
-      }
-      auto sh = wk.lock();
-      if (!sh) { s->drop(Status::Cancelled, "kernel destroyed before release"); return; }
-      bool queued = false, closed = false;
-      if (sh->cfg.enabled) {
-        std::lock_guard l(sh->m);
-        closed = sh->closed;
-        if (!closed && sh->active > 0) {
-          const int pi = int(p);
-          sh->q[pi].push_back(Job{s});
-          sh->high_water[pi] = std::max(sh->high_water[pi], sh->q[pi].size());
-          queued = true;
+    try {
+      s->released = false;
+      { std::lock_guard l(s->cm); s->deps = deps; }
+      auto j = std::make_shared<Join>();
+      j->left = deps.size() + 1; // +1 released below, after all registrations
+      std::weak_ptr<Shared> wk = sh_;
+      auto release = [j, s, wk, p](Status st) {
+        if (st != Status::Ok) { int ok = int(Status::Ok); j->bad.compare_exchange_strong(ok, int(st)); }
+        if (j->left.fetch_sub(1) != 1) return;
+        try {
+          { std::lock_guard l(s->cm); s->deps.clear(); }
+          if (j->bad.load() != int(Status::Ok)) {
+            const std::string why = std::string("dependency ") + to_string(Status(j->bad.load()));
+            // Stays unreleased: a helper must never run it (drop claims it).
+            if (s->drop(Status::Failed, why.c_str()) && s->core) s->core->bump(&Stats::dependency_failed);
+            return;
+          }
+          auto sh = wk.lock();
+          if (!sh) { s->drop(Status::Cancelled, "kernel destroyed before release"); return; }
+          bool queued = false, closed = false;
+          {
+            std::lock_guard l(sh->m);
+            closed = sh->closed;
+            if (!closed && sh->cfg.enabled && sh->active > 0) {
+              const int pi = int(p);
+              sh->q[pi].push_back(Job{s});
+              sh->high_water[pi] = std::max(sh->high_water[pi], sh->q[pi].size());
+              queued = true;
+            }
+            if (!closed) s->released = true; // queued, or about to run inline here: a helper may now claim it
+          }
+          if (queued) { sh->cv.notify_all(); return; }
+          if (closed) { s->drop(Status::Cancelled, "kernel shut down before release"); return; }
+          sh->core->bump(&Stats::inline_runs);
+          s->run(); // disabled kernel: inline (inside the trampoline, so no recursion)
+        } catch (...) {
+          s->drop(Status::Failed, "out of memory while releasing the job");
         }
-      }
-      if (queued) { sh->cv.notify_all(); return; }
-      if (closed) { s->drop(Status::Cancelled, "kernel shut down before release"); return; }
-      sh->core->bump(&Stats::inline_runs);
-      s->run(); // disabled kernel: inline (inside the trampoline, so no recursion)
-    };
-    detail::Trampoline::run([deps = std::move(deps), release]() mutable {
+      };
       for (auto &d : deps) d->on_done(release);
       release(Status::Ok);
-    });
+    } catch (...) {
+      s->drop(Status::Failed, "submit_after: out of memory");
+      throw;
+    }
     return t;
   }
 
@@ -783,6 +876,7 @@ private:
   }
   static void loop(std::shared_ptr<Shared> sh, unsigned idx, std::stop_token st) {
     detail::current_kernel = sh.get();
+    detail::current_core = sh->core.get();
     for (;;) {
       Job j;
       {
@@ -802,6 +896,7 @@ private:
       j.c->run(); // no-op if a waiting worker already claimed it
     }
     detail::current_kernel = nullptr;
+    detail::current_core = nullptr;
   }
 
   std::shared_ptr<Shared> sh_;

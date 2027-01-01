@@ -353,3 +353,54 @@ the timing loop (it read 0 ms). `accuracy.py` now fails any non-positive timing.
 4. Foreign languages link `libmtb_hm.so` (built by `lang/build_libs.sh`) through `hm_capi.cpp`; the caller owns all buffers.
 5. Run `bash MASTER/kernel/run_checks.sh` in CI before enabling the flag by default.
 6. Rollback: unset `MTB_ADAPTIVE_KERNEL`, or revert the branch (changes are confined to `MASTER/kernel/`).
+
+## 12. Kernel 1.1 (1 Jan 2027 work order, Part A)
+
+Base for this batch `99fbefde` → head in the PR. Cloud VM as above (Xeon 2 vCPU, g++ 14.2, clang 18.1.3). Unique checks per configuration: kernel_test 159, kernel_regression_test 58, kernel_oom_test 3, **kernel_deps_test 79 (new), kernel_deps_oom_test 3 (new)** = 302, each run on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan. Plus 30 isolated-process dependency-chain runs with a watchdog. The C++17 build must fail. One command: `bash MASTER/kernel/run_checks.sh`.
+
+History of the depth numbers, resolved against source: the help cap went 256 → 4096 → 512 and the sync-chain test went 3000 → 900 (hung) → 500. In 1.1 the cap stays 512 as a nesting bound only; stack safety is now measured in bytes; deep chains use `submit_after`.
+
+**A1 Deep dependencies.** Reproduced first, in isolated processes under a watchdog, on 99fbefde:
+
+| Case (both workers occupied, one can help) | 99fbefde | 1.1 sync `wait()` | 1.1 `submit_after` |
+|---|---|---|---|
+| 511 / 512 / 513 jobs, 1 or 2 workers | completes (nesting 509–512) | completes | completes (nesting 0) |
+| 900 / 3000 jobs | **blocks forever** (watchdog 124) | ends with a recoverable error (rc 3): `WaitRefused` → the waiting job Failed → its dependants Failed; jobs that ran keep their values | completes |
+| 100 000 jobs | — | recoverable error | completes in 152–212 ms |
+| 256 KB stacks, 4 KB per job, 60 jobs | **crash** (SIGSEGV, 139) | recoverable error | completes |
+| 256 KB stacks, 30 / 40 jobs | 30 completes | completes | completes |
+
+What changed: `submit_after(deps, …)` queues a job only when every dependency has finished. No thread waits, release runs through a per-thread trampoline (no recursion), and a failed or cancelled dependency makes the dependant Failed without running. Cycles cannot be expressed. A synchronous `wait()` returns `Status::WaitRefused` instead of blocking where blocking could never finish: the job is unstarted, this worker may not help (nesting 512, or stack below a quarter of the thread's stack, 32–128 KB), and no other worker of that kernel is free; or a wait-for graph finds a cycle. Waits on worker threads block in 1 ms slices and keep helping, so a job released later is picked up. A waiting worker helps an unreleased job's dependencies, never the job itself.
+
+**A2 Lifetime.** 99fbefde: destroying a kernel from its own worker, or from another kernel's worker while a peer waits back, aborted with `Resource deadlock avoided`. 1.1: worker state lives in a shared object owned by the workers, and `~Kernel` on any worker hands the threads to a reaper thread (a process-lifetime object, never a worker). Both cases complete. Checked too: repeated and simultaneous shutdown, throwing jobs, queued cancellation, both destruction orders with cross-kernel dependants, every ticket resolving, reservations back to 0, and thread count back to baseline + 1 (the reaper).
+
+**A3 Independent review of the final code.** The round-5 items on 6855d8e passed: a full lane while a helper runs, purge allocation failure, re-entrant destructors, FIFO after a purge, exact accounting, and lock order. The reviewer then found six defects in 1.1. All are fixed, each with a check:
+
+| # | Defect | Fix | Check |
+|---|---|---|---|
+| C1 CRITICAL | waiting on a `submit_after` job ran it before its dependency finished | release gate; helpers run the dependencies, never an unreleased job | `a3_wait_does_not_run_unreleased` |
+| H1 HIGH | disabled kernel: a released job waiting on a new `submit_after` ticket deadlocked (trampoline deferral) | `wait()` drains the thread's own deferred callbacks first | `a3_disabled_nested_after` |
+| M1 | allocation failure in `submit_after` or release lost jobs and broke accounting | exception-safe registration and release | `kernel_deps_oom_test` (60-point sweep: 0 lost) |
+| M2 | fixed 128 KB margin refused a 30-job chain that 99fbefde completed on 256 KB stacks | margin = a quarter of the stack (32–128 KB); wait if a peer worker is free | probe: 30 and 40 must complete |
+| L1 | stack guard ignored the caller's frame | measured in a non-inlined function | `a3_stack_guard_counts_frame` (its first version was defeated by clang shrinking a constant alloca) |
+| L2 | disabled kernel after shutdown ran dependants instead of cancelling them | closed state checked for every kernel | in `a3_disabled_nested_after` |
+| — | static destruction order (wait graph vs reaper) at exit | both are process-lifetime objects | by reasoning |
+
+**The fixes above have not yet had a further independent review; see the PR for that status.**
+
+**A4 Performance (synthetic 120 Hz loop, 3 × 5 s, final code).** A hitch is a frame interval over 12.5 ms.
+
+| Mode | Frame p50 / p95 / p99 / worst (ms) | Hitches | Solves / 5 s | Peak RSS (MB) |
+|---|---|---|---|---|
+| none | 8.33 / 8.39–8.40 / 8.42–8.44 / 8.51–8.78 | 0 | 0 | 3.9–4.0 |
+| one thread per job | 8.33 / 12.08–12.25 / 15.70–15.92 / 17.26–20.42 | 17–23 | 420–435 | 13.3–13.4 |
+| existing `submit_grid` | 8.33 / 8.37–8.38 / 8.40–8.43 / 8.90–9.36 | 0 | 220–235 | 6.7–7.1 |
+| kernel, 1 worker | 8.33 / 8.36–8.37 / 8.41–8.47 / 8.94–12.36 | 0 | 229–239 | 8.1–8.2 |
+| kernel, 2 workers (worker 0 frame-only) | 8.33 / 8.36–8.38 / 8.41–8.44 / 8.63–8.96 | 0 | 236–239 | 8.0–8.2 |
+| kernel, 2 workers, unprotected | 8.33 / 8.34 / 8.36–8.41 / 12.02–12.26 | 0 | 451–465 | 10.3–10.6 |
+| `MTB_ADAPTIVE_KERNEL` unset | as existing | 0 | 234–236 | 7.8–8.0 (kernel disabled) |
+| `MTB_ADAPTIVE_KERNEL=1` | as kernel, 1 worker | 0 | 231–239 | 8.1–8.2 (enabled) |
+
+Throughput trade-off, investigated: on 2 vCPUs the frame-only worker 0 halves background throughput. An unprotected two-worker kernel matches thread-per-job throughput with no hitches, because two workers do not oversubscribe the way four threads do. Its worst frame is 12.0–12.3 ms, near the hitch threshold. On 24 threads the reserved worker costs 1/22 of the budget. The default stays protected; choosing unprotected on low-core machines is left to the integrator, not decided from one host. Backlog stays at the producer's limit of 4 in every mode, and background work never starved. These results are synthetic, not from real games.
+
+**Interface changes for ChatGPT.** New: `submit_after(std::vector<Dependency>, Priority, F, Options)`, `Ticket::dependency()`, `Status::WaitRefused`, `Stats::dependency_failed`, `Stats::waits_refused`. Behaviour change: `Ticket::wait()` can return `WaitRefused`, and `get()`/`take()` then throw. Existing callers that only compare with `Ok` are unaffected. The flag, rollback (unset `MTB_ADAPTIVE_KERNEL`) and the legacy `submit_grid` path are unchanged. Windows `GetCurrentThreadStackLimits` is used but unbuilt here (unverified).

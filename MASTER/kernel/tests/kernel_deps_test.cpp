@@ -242,13 +242,83 @@ static void a2_shutdown_matrix() {
 // first version measured a heap "fake stack" local, read 0 bytes and refused
 // all helping (kernel_regression_test then hung in r1, kernel_oom_test failed).
 static void a1_stack_measure() {
-  CHECK(detail::stack_left() >= detail::min_help_stack); // main thread
+  CHECK(detail::stack_left() >= detail::min_help_stack()); // main thread
   Kernel k(on(1));
-  auto t = k.submit(Priority::Interactive, [] { return detail::stack_left() >= detail::min_help_stack; });
+  auto t = k.submit(Priority::Interactive, [] { return detail::stack_left() >= detail::min_help_stack(); });
   CHECK(t.get());
 }
 
+// Review A3 (1.1): a worker waiting on an unreleased submit_after job must
+// not run it early; the dependant of a failing dependency is Failed unrun.
+static void a3_wait_does_not_run_unreleased() {
+  Kernel k(on(2));
+  std::atomic<bool> a_done{false};
+  std::atomic<int> ran{0};
+  auto a = k.submit(Priority::Interactive, [&]() -> int { std::this_thread::sleep_for(100ms); a_done = true; throw std::runtime_error("A failed"); });
+  auto b = k.submit_after({a.dependency()}, Priority::Interactive, [&] { ++ran; return a_done.load() ? 1 : 0; });
+  auto w = k.submit(Priority::Interactive, [&] { return int(b.wait()); });
+  CHECK(Status(w.get()) == Status::Failed && ran == 0 && b.error().find("dependency failed") != std::string::npos);
+  const auto st = k.stats();
+  CHECK(st.dependency_failed == 1 && balanced(st));
+  // And a helper that waits on a dependant whose dependency is queued runs the
+  // dependency, then the dependant (no deadlock, correct order).
+  Kernel one(on(1));
+  std::atomic<bool> hold{true};
+  auto busy = one.submit(Priority::Interactive, [&] { while (hold) std::this_thread::sleep_for(1ms); return 0; });
+  Kernel other(on(1));
+  auto x = one.submit(Priority::Interactive, [] { return 20; });             // queued behind busy
+  auto y = one.submit_after({x.dependency()}, Priority::Interactive, [x] { return x.get() + 1; });
+  auto z = other.submit(Priority::Interactive, [y] { return y.get() + 1; });    // helps x, then y
+  auto s = z.wait_for(5s);
+  CHECK(s && *s == Status::Ok && z.get() == 22);
+  hold = false;
+}
+
+// Review A3 (1.1): on the default (disabled) kernel, a job released by
+// submit_after that itself waits on a new submit_after ticket completes.
+static void a3_disabled_nested_after() {
+  for (int variant = 0; variant < 2; ++variant) {
+    Kernel k; // disabled
+    Kernel ke(on(2));
+    auto a = variant == 0 ? k.submit(Priority::Interactive, [] { return 1; })
+                          : ke.submit(Priority::Interactive, [] { std::this_thread::sleep_for(20ms); return 1; });
+    auto b = k.submit_after({a.dependency()}, Priority::Interactive, [&] {
+      auto c = k.submit_after({a.dependency()}, Priority::Interactive, [] { return 41; });
+      return c.get() + 1;
+    });
+    auto s = b.wait_for(5s);
+    CHECK(s && *s == Status::Ok && b.get() == 42);
+  }
+  // Disabled kernel shut down: dependants released afterwards are Cancelled.
+  Kernel k;
+  Kernel ke(on(1));
+  std::atomic<bool> hold{true};
+  auto g = ke.submit(Priority::Interactive, [&] { while (hold) std::this_thread::sleep_for(1ms); return 0; });
+  auto d = k.submit_after({g.dependency()}, Priority::Interactive, [] { return 1; });
+  k.shutdown();
+  hold = false;
+  CHECK(d.wait() == Status::Cancelled);
+}
+
+// Review A3 (1.1): the stack guard counts the caller's own frame. The size is
+// opaque and the buffer escapes: clang otherwise shrank a constant 420 KB
+// alloca to 8 bytes and this check measured nothing.
+static volatile std::size_t opaque_bytes = 420 * 1024;
+__attribute__((noinline)) static std::size_t left_after_alloca() {
+  const std::size_t bytes = opaque_bytes;
+  char *p = static_cast<char *>(__builtin_alloca(bytes));
+  for (std::size_t i = 0; i < bytes; i += 4096) p[i] = 1;
+  asm volatile("" : : "r"(p) : "memory");
+  return detail::stack_left();
+}
+static void a3_stack_guard_counts_frame() {
+  const std::size_t before = detail::stack_left();
+  const std::size_t after = left_after_alloca();
+  CHECK(before != SIZE_MAX && before > after + 400 * 1024);
+}
+
 int main() {
+  a3_wait_does_not_run_unreleased(); a3_disabled_nested_after(); a3_stack_guard_counts_frame();
   a1_stack_measure();
   a1_chains_after(); a1_sync_limit_recoverable(); a1_error_propagation(); a1_cancel_deadline_shutdown();
   a1_cross_kernel(); a1_wait_cycles(); a2_destroy_from_workers(); a2_shutdown_matrix();
