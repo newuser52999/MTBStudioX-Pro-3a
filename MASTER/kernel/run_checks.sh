@@ -10,13 +10,13 @@ step() { echo "== $*"; }
 bad() { echo "FAIL: $*"; fail=1; }
 run_tests() { # dir label env...
   local d=$1 label=$2; shift 2
-  [ -x "$d/kernel_test" ] && [ -x "$d/kernel_regression_test" ] && [ -x "$d/kernel_oom_test" ] || { bad "$label: binaries missing"; return; }
+  for t in kernel_test kernel_regression_test kernel_oom_test kernel_deps_test; do [ -x "$d/$t" ] || { bad "$label: $t missing"; return; }; done
   for i in $(seq 1 "$reps"); do
-    for t in kernel_test kernel_regression_test kernel_oom_test; do
+    for t in kernel_test kernel_regression_test kernel_oom_test kernel_deps_test; do
       env "$@" timeout 300 "$d/$t" > "$d/$t.$i.out" 2>&1 || { bad "$label $t run $i"; grep -m3 -E "FAIL|WARNING|ERROR" "$d/$t.$i.out"; }
     done
   done
-  tail -qn1 "$d"/kernel_test.1.out "$d"/kernel_regression_test.1.out "$d"/kernel_oom_test.1.out 2>/dev/null | sed "s/^/   $label: /"
+  tail -qn1 "$d"/kernel_test.1.out "$d"/kernel_regression_test.1.out "$d"/kernel_oom_test.1.out "$d"/kernel_deps_test.1.out 2>/dev/null | sed "s/^/   $label: /"
 }
 for cfg in "g++-14 c++20" "g++-14 c++26" "clang++ c++20" "clang++ c++26"; do
   set -- $cfg; d=$out/$1-$2
@@ -24,6 +24,16 @@ for cfg in "g++-14 c++20" "g++-14 c++26" "clang++ c++20" "clang++ c++26"; do
   CXX=$1 STD=$2 bash "$here/build.sh" "$d" > "$d.log" 2>&1 || { bad "build $1 $2"; continue; }
   run_tests "$d" "$1 $2"
 done
+step "dependency chains in isolated processes (A1): submit_after must complete; sync must complete or fail recoverably; never block (124) or crash (139)"
+probe() { # expected-rc n mode workers [stack-limit-kb] [bytes-per-job]
+  local want=$1 n=$2 m=$3 w=$4 lim=${5:-} b=${6:-0} rc
+  if [ -n "$lim" ]; then (ulimit -s "$lim"; timeout 60 "$out/g++-14-c++20/dep_chain_probe" "$n" "$m" "$w" "$b" > "$out/probe.out" 2>&1); rc=$?
+  else timeout 60 "$out/g++-14-c++20/dep_chain_probe" "$n" "$m" "$w" "$b" > "$out/probe.out" 2>&1; rc=$?; fi
+  case " $want " in *" $rc "*) echo "   ok rc=$rc $(head -c 70 "$out/probe.out")";; *) bad "probe n=$n $m w=$w stack=${lim:-default} rc=$rc (want $want)";; esac
+}
+for w in 1 2; do for n in 511 512 513 900 3000; do probe 0 "$n" after "$w"; probe "0 3" "$n" sync "$w"; done; done
+probe 0 100000 after 2; probe 3 100000 sync 2
+for n in 30 511 3000; do probe "0 3" "$n" sync 2 256 4096; probe 0 "$n" after 2 256 4096; done
 step "build must fail for C++17 (review D9: build errors were ignored)"
 if CXX=g++-14 STD=c++17 bash "$here/build.sh" "$out/c17" > "$out/c17.log" 2>&1; then bad "C++17 build returned 0"; else echo "   ok: non-zero"; fi
 step "ThreadSanitizer"

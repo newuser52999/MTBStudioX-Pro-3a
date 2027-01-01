@@ -8,8 +8,13 @@
 //   thread   - one std::thread per background job, 4 in flight (BackgroundJob pattern)
 //   existing - mtb::math10::submit_grid single-slot path (busy => skip)
 //   kernel   - adaptive kernel, Background priority, WORKERS workers
+//   kernel_unprotected - as kernel, but worker 0 also runs Background work
+//   env      - kernel configured only from MTB_ADAPTIVE_KERNEL / MTB_KERNEL_WORKERS
+//              (unset: disabled, so solves run inline on the producer thread)
 // Output (one CSV row): mode,ticks,work_p50_us,work_p95_us,work_p99_us,work_max_us,
-//   late_ticks,late_pct,tick_p99_us,hitches(>1.5x period),bg_solves,peak_rss_kb
+//   late_ticks,late_pct,tick_p99_us,hitches(>1.5x period),bg_solves,peak_rss_kb,
+//   tick_p50_us,tick_p95_us,tick_max_us,backlog_max,kernel_enabled
+// A hitch is a frame interval longer than 1.5 x 8.333 ms = 12.5 ms.
 #include "mtb/kernel/aml_kernel.hpp"
 #include <sys/resource.h>
 #include <cstdio>
@@ -43,6 +48,8 @@ int main(int argc, char **argv) {
 
   std::atomic<bool> stop{false};
   std::atomic<long> solves{0};
+  std::atomic<long> in_flight{0}, backlog_max{0};
+  auto note_backlog = [&](long v) { long m = backlog_max.load(); while (v > m && !backlog_max.compare_exchange_weak(m, v)) {} };
   std::thread producer;
   std::unique_ptr<kernel::Kernel> k;
   std::unique_ptr<kernel::AmlService> aml;
@@ -51,7 +58,7 @@ int main(int argc, char **argv) {
     producer = std::thread([&] {
       std::list<std::thread> live;
       while (!stop) {
-        while (live.size() < 4) live.emplace_back([&] { if (math10::grid(32, 32, 32, rhs).ok) ++solves; });
+        while (live.size() < 4) { live.emplace_back([&] { if (math10::grid(32, 32, 32, rhs).ok) ++solves; }); note_backlog(long(live.size())); }
         live.front().join(); live.pop_front();
       }
       for (auto &t : live) t.join();
@@ -63,14 +70,16 @@ int main(int argc, char **argv) {
         catch (const std::exception &) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
       }
     });
-  } else if (mode == "kernel") {
-    kernel::Config c; c.enabled = true; c.workers = workers;
+  } else if (mode == "kernel" || mode == "kernel_unprotected" || mode == "env") {
+    kernel::Config c;
+    if (mode == "env") c = kernel::Config::from_environment();
+    else { c.enabled = true; c.workers = workers; c.protect_worker0 = mode == "kernel"; }
     k = std::make_unique<kernel::Kernel>(c);
     aml = std::make_unique<kernel::AmlService>(*k);
     producer = std::thread([&] {
       std::list<kernel::Ticket<math10::GridResult>> live;
       while (!stop) {
-        while (live.size() < 4) live.push_back(aml->grid(32, 32, 32, rhs));
+        while (live.size() < 4) { live.push_back(aml->grid(32, 32, 32, rhs)); note_backlog(long(live.size())); }
         if (live.front().wait() == kernel::Status::Ok && live.front().get().ok) ++solves;
         live.pop_front();
       }
@@ -103,6 +112,7 @@ int main(int argc, char **argv) {
   }
   stop = true;
   producer.joinable() ? producer.join() : void();
+  const bool kernel_was_enabled = k && k->enabled();
   if (k) k->shutdown();
   auto pct = [](std::vector<double> v, double p) { std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, size_t(v.size() * p))]; };
   long hitches = 0;
@@ -110,4 +120,5 @@ int main(int argc, char **argv) {
   rusage ru{}; getrusage(RUSAGE_SELF, &ru);
   std::printf("%s,%zu,%.1f,%.1f,%.1f,%.1f,%ld,%.2f,%.1f,%ld,%ld,%ld\n", mode.c_str(), work.size(), pct(work, .5), pct(work, .95),
               pct(work, .99), pct(work, 1), late, 100.0 * late / work.size(), pct(tick, .99), hitches, solves.load(), ru.ru_maxrss);
+  std::printf("extra,%.1f,%.1f,%.1f,%ld,%d\n", pct(tick, .5), pct(tick, .95), pct(tick, 1), backlog_max.load(), int(kernel_was_enabled));
 }
