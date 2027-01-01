@@ -1,0 +1,5 @@
+add_executable(mtb_h30_math_tests tests/math_tests.cpp)
+target_include_directories(mtb_h30_math_tests PRIVATE integration)
+target_link_libraries(mtb_h30_math_tests PRIVATE HM::AML_V10)
+mtb_h25_strict(mtb_h30_math_tests 20)
+add_test(NAME mtb_h30_math_tests COMMAND mtb_h30_math_tests)

@@ -1,0 +1,3 @@
+#include "clone_preview.hpp"
+#include <cassert>
+int main(){mtb::AssetBrowser b;assert(b.add({"a","Original A","stage"}));assert(b.add({"b","Original B","character"}));assert(!mtb::register_clone_preview(b,false,"a","","New"));assert(!mtb::register_clone_preview(b,true,"missing","","New"));assert(!mtb::register_clone_preview(b,true,"a","a","New"));assert(!mtb::register_clone_preview(b,true,"a","missing","New"));assert(mtb::register_clone_preview(b,true,"a","","New"));assert(!mtb::register_clone_preview(b,true,"a","","New"));assert(mtb::register_clone_preview(b,true,"a","b","Fusion"));assert(b.search("").size()==4);assert(b.search("Original A").size()==1);assert(b.search("Fusion").size()==1);}

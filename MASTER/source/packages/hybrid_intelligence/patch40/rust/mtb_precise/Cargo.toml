@@ -1,0 +1,13 @@
+[package]
+name = "mtb_precise"
+version = "0.23.0"
+edition = "2021"
+description = "MTB Patch 40 double-double maths for Rust: a safe wrapper over the one C++ implementation"
+license = "LicenseRef-MTBSTUDIOX-Private"
+publish = false
+build = "build.rs"
+
+[dependencies]
+
+[features]
+aml-v10 = []

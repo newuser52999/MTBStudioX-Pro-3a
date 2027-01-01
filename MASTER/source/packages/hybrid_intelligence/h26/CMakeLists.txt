@@ -1,0 +1,7 @@
+add_executable(mtb_h26_ai_worker src/ai_worker.cpp)
+target_link_libraries(mtb_h26_ai_worker PRIVATE hm_aml_runtime mtb_h25_production_graph)
+mtb_h25_strict(mtb_h26_ai_worker 20)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME mtb_h26_ai_adapter COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adapter.py" "$<TARGET_FILE:mtb_h26_ai_worker>")
+endif()

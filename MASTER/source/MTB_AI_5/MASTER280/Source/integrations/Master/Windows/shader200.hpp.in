@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr char shader200[]=R"SHADER(@REVIEW200_HLSL@)SHADER";

@@ -1,0 +1,2008 @@
+#include <windows.h>
+#include "../Core/persistence.hpp"
+#include "../Core/windows_hid_discovery.hpp"
+#include "../Core/windows_hid_input.hpp"
+#include "../Core/windows_gamepad.hpp"
+#include "../Core/input_providers.hpp"
+#include "../Core/controller_profiles.hpp"
+#include "../Core/fighting_match_runtime.hpp"
+#include "../Core/sim_make_engine_registry.hpp"
+#include "../Core/hybrid_project_session.hpp"
+#include "../Core/hybrid_engine.hpp"
+#include "local_ai_panel.hpp"
+#include "../Core/windows_wasapi_backend.hpp"
+#include "../Core/fighting_animation_config.hpp"
+#include "../Core/fighting_roster_config.hpp"
+#include "../Core/stage_config.hpp"
+#include "../Core/stage_package.hpp"
+#include "../Core/stage_zip.hpp"
+#include "../Core/asset_decode_queue.hpp"
+#include "../Core/config_utf8.hpp"
+#include <stdexcept>
+#include <locale>
+#include "../Core/fighting_dynamic_hitboxes.hpp"
+#include "../Core/sdl_gamepads.hpp"
+#include "../Core/windows_detection.hpp"
+#include "../Core/npu_detection.hpp"
+static mtb::NpuStatus npu_status=mtb::NpuStatus::Unknown;
+#include "../Core/dx12_viewport.hpp"
+#include "../Core/preview_timer.hpp"
+#include "../Core/preview_clock_trial.hpp"
+#include "../Core/dx12_image_preview.hpp"
+#include "../Core/dx12_character_preview.hpp"
+#include "../Core/dx12_resize_pipeline.hpp"
+#include "../Core/dx12_resize_resources.hpp"
+#include "../Core/dx12_resize_transfer.hpp"
+#include "../Core/dx12_resize_execute.hpp"
+#include "../Core/dx12_upscale_provider.hpp"
+#include "../Core/image_wic.hpp"
+#include "../Core/image_budget.hpp"
+#include "../Core/processing_stats.hpp"
+#include "../Core/lsr_graphics_diagnostics.hpp"
+static mtb::ProcessingStats processing_stats;
+#include <commdlg.h>
+#include <cwchar>
+#include <algorithm>
+static mtb::RgbaImage imported_image, resized_image;
+#include "../Core/background_job.hpp"
+static bool verify_warp=false;
+struct ResizeResult {
+ mtb::gpu_lab::Method shader=mtb::gpu_lab::Method::Original;
+ mtb::gpu_lab::Incident incident;
+ std::shared_ptr<const mtb::GpuFilters> filters;
+ mtb::gpu_lab::Shape shape{};
+ mtb::RgbaImage image;
+ mtb::settings::Compute actual=mtb::settings::Compute::Automatic;
+ bool ok=false,filtered=false;
+ double elapsed_ms=0;
+};
+static mtb::BackgroundJob<ResizeResult> resize_job;
+static bool resizing=false;
+// Load and Recover can replace imported_image while a worker reads it.
+// Keep the source stable until the result is collected, even on discard.
+static constexpr int resize_controls[]={104,105,107,108,161,162};
+// The clip fields used to overlap project buttons and audio selectors.
+static constexpr int clip_field_base=3260;
+static void record_resize(unsigned w,unsigned h,mtb::settings::Compute actual,double ms,bool ok);
+static bool discard_resize=false;
+static HWND image_preview=nullptr;
+static HWND asset_thumbnail_window=nullptr;
+static mtb::RgbaImage asset_browser_thumb;
+static std::size_t asset_browser_offset=0;
+static bool asset_browser_navigating=false;
+static mtb::RgbaImage original_thumb,processed_thumb;
+static mtb::upscale::RenderPlan thumbnail_plan();
+static void make_thumb(const mtb::RgbaImage& src,mtb::RgbaImage& dst){
+ dst={};
+ if(!src.width||!src.height)return;
+ double scale=(std::min)(1.0,(std::min)(512.0/src.width,512.0/src.height));
+ mtb::RgbaImage temp;
+ temp.width=(std::max)(1u,unsigned(src.width*scale));temp.height=(std::max)(1u,unsigned(src.height*scale));
+ if(thumbnail_plan().try_area(src.pixels,src.width,src.height,temp.width,temp.height,temp.pixels)||
+    mtb::upscale::resize_rgba(src.pixels,src.width,src.height,temp.width,temp.height,temp.pixels)){
+ for(std::size_t i=0;i<temp.pixels.size();i+=4)std::swap(temp.pixels[i],temp.pixels[i+2]);
+ dst=std::move(temp);
+ }
+}
+static void paint_image(HDC dc,const RECT& rc,const mtb::RgbaImage& img){
+ if(img.pixels.empty())return;
+ int w=rc.right-rc.left,h=rc.bottom-rc.top;
+ if(w<=0||h<=0)return;
+ double scale=(std::min)(double(w)/img.width,double(h)/img.height);
+ int dw=(std::max)(1,int(img.width*scale)),dh=(std::max)(1,int(img.height*scale));
+ BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=img.width;info.bmiHeader.biHeight=-LONG(img.height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+ try{
+ SetStretchBltMode(dc,HALFTONE);
+ StretchDIBits(dc,rc.left+(w-dw)/2,rc.top+(h-dh)/2,dw,dh,0,0,img.width,img.height,img.pixels.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+ }catch(...){}
+}
+static LRESULT CALLBACK image_preview_proc_impl(HWND w,UINT m,WPARAM a,LPARAM b){
+ if(m==WM_PAINT){PAINTSTRUCT ps{};auto dc=BeginPaint(w,&ps);RECT rc{};GetClientRect(w,&rc);FillRect(dc,&rc,GetSysColorBrush(COLOR_WINDOW));if(w==asset_thumbnail_window){TextOutW(dc,4,2,L"Selected asset thumbnail",24);paint_image(dc,rc,asset_browser_thumb);}else{RECT left=rc,right=rc;left.right=rc.right/2-2;right.left=rc.right/2+2;left.top+=22;right.top+=22;TextOutW(dc,4,2,L"Original",8);TextOutW(dc,right.left,2,L"Processed",9);paint_image(dc,left,original_thumb);paint_image(dc,right,processed_thumb);}EndPaint(w,&ps);return 0;}
+ return DefWindowProcW(w,m,a,b);
+}
+static LRESULT CALLBACK image_preview_proc(HWND w,UINT m,WPARAM a,LPARAM b) noexcept {
+ try { return image_preview_proc_impl(w,m,a,b); }
+ catch(const std::exception& e) {
+  OutputDebugStringA("image_preview_proc exception: ");OutputDebugStringA(e.what());OutputDebugStringA("\n");
+  try { std::ofstream log(std::filesystem::temp_directory_path()/L"MTBStudioX-startup-error.txt",std::ios::app);log<<"image_preview_proc message="<<m<<" exception="<<e.what()<<"\n"; } catch(...) {}
+  if(m==WM_CREATE)return -1;
+  PostQuitMessage(1);return 0;
+ } catch(...) {
+  OutputDebugStringA("image_preview_proc: unknown exception\n");
+  try { std::ofstream log(std::filesystem::temp_directory_path()/L"MTBStudioX-startup-error.txt",std::ios::app);log<<"image_preview_proc message="<<m<<" unknown exception\n"; } catch(...) {}
+  if(m==WM_CREATE)return -1;
+  PostQuitMessage(1);return 0;
+ }
+}
+
+static HWND resolution_control=nullptr,width_control=nullptr,height_control=nullptr;
+static constexpr unsigned sizes[][2]={{1280,720},{1920,1080},{2560,1440},{3840,2160},{7680,4320},{10240,5760},{11520,6480}};
+static mtb::Dx12Viewport viewport;
+static mtb::PreviewTimer preview_timer;
+static mtb::PreviewClockTrial clock_trial;
+static bool scheduled_preview=false,auto_clock=false,simulate_clock=false;
+static bool clock_fault=false,clock_saved=false;
+static WNDPROC previous_viewport_proc=nullptr;
+static std::uint64_t held_images=0,idle_ticks=0,idle_holds=0;
+static LRESULT CALLBACK preview_window_proc(HWND w,UINT m,WPARAM a,LPARAM b){
+ if(m==WM_PAINT||m==WM_SIZE||m==WM_SHOWWINDOW||m==WM_ERASEBKGND||m==WM_DISPLAYCHANGE)
+  viewport.invalidate();
+ return CallWindowProcW(previous_viewport_proc,w,m,a,b);
+}
+static mtb::sprites::ImagePreview gpu_preview;
+static mtb::sprites::CharacterPreview character_preview;
+static mtb::sprites::Atlas preview_atlas, opponent_atlas;
+static bool opponent_loaded=false;
+static std::array<mtb::fighting::FighterAnimationClips,2> fighter_clips;
+static std::array<bool,2> fighter_clips_ready{};
+static mtb::fighting::AnimationConfig fighter_config{};
+static mtb::fighting::RosterConfig roster_config{};
+static mtb::stage::Background stage_background;
+static unsigned stage_layers=0;
+static mtb::stage::StageConfig stage_config{};
+static std::array<bool,64> stage_slots{};
+static mtb::parallax::Position stage_camera{};
+static double stage_zoom=1;
+static std::array<std::array<mtb::sprites::Atlas,6>,2> roster_atlases;
+static std::array<std::array<bool,6>,2> roster_loaded{},roster_attempted{};
+static mtb::assets::DecodeQueue<mtb::RgbaImage> roster_queue;
+static std::uint64_t roster_generation=1,roster_job_generation=0;
+static mtb::scene2d::Scene character_scene;
+static std::vector<mtb::sprites::CharacterAnimation> preview_characters;
+static bool character_mode=false;
+static bool character_playing=true;
+static double character_speed=1.0;
+static bool character_loop=true;
+static unsigned character_facings=1;
+static unsigned selected_character_facing=0;
+static auto character_tick=std::chrono::steady_clock::now();
+static mtb::Dx12ResizePipeline resize_pipeline;
+static HWND viewport_window=nullptr;
+static bool frame_ok=false,renderer_restart_pending=false;
+static mtb::Dx12Device dx12;
+static mtb::hybrid::HybridEngine hybrid_engine;
+static mtb::shell::LocalAiPanel local_ai(hybrid_engine);
+static mtb::audio::WindowsWasapiBackend wasapi_audio_backend;
+static HWND audio_device_control=nullptr;
+static HWND audio_event_control=nullptr;
+static mtb::EngineServices& engines=hybrid_engine.services();
+static mtb::sim_make::EngineRegistry sim_make_engines;
+static mtb::sim_make::HybridProjectSession& hybrid_project_session=hybrid_engine.project();
+static HWND sim_make_engine_control=nullptr;
+static HWND project_name_control=nullptr;
+static std::filesystem::path active_project_file;
+static bool restore_project_image_preview(){
+ if(resizing||active_project_file.empty()||!hybrid_project_session.open())return false;
+ MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+ if(!GlobalMemoryStatusEx(&memory))return false;
+ const auto hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(FAILED(hr)&&hr!=RPC_E_CHANGED_MODE)return false;
+ bool restored=false;
+ {
+  Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+  if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))){
+   for(const auto& asset:hybrid_project_session.assets().records()){
+    if(asset.state!=mtb::sim_make::AssetState::Imported||asset.kind!=mtb::sim_make::AssetKind::Background)continue;
+    const auto path=active_project_file.parent_path()/std::filesystem::u8path(asset.relative_source);
+    auto ext=path.extension().wstring();
+    std::transform(ext.begin(),ext.end(),ext.begin(),[](wchar_t c){return c>=L'A'&&c<=L'Z'?c+32:c;});
+    if(ext!=L".png"&&ext!=L".jpg"&&ext!=L".jpeg"&&ext!=L".bmp"&&ext!=L".tif"&&ext!=L".tiff")continue;
+    mtb::RgbaImage decoded;
+    if(!mtb::load_image_bounded(factory.Get(),path.c_str(),memory.ullAvailPhys,imported_image.pixels.size()+resized_image.pixels.size(),decoded))continue;
+    if(frame_ok&&viewport.frame_ready()){gpu_preview.reset();held_images=0;}
+  imported_image=std::move(decoded);resized_image={};processed_thumb={};make_thumb(imported_image,original_thumb);
+    restored=true;break;
+   }
+  }
+ }
+ if(SUCCEEDED(hr))CoUninitialize();
+ if(restored&&image_preview)InvalidateRect(image_preview,nullptr,TRUE);
+ return restored;
+}
+
+#include <string>
+#include <chrono>
+#include "../Core/frame_history.hpp"
+static mtb::FrameHistory history;
+static HWND graph_window=nullptr;
+static LRESULT CALLBACK graph_proc_impl(HWND w,UINT m,WPARAM a,LPARAM b){
+ if(m!=WM_PAINT)return DefWindowProcW(w,m,a,b);
+ PAINTSTRUCT ps{};
+ HDC dc=BeginPaint(w,&ps);
+ RECT rc{};
+ GetClientRect(w,&rc);
+ FillRect(dc,&rc,GetSysColorBrush(COLOR_WINDOW));
+ const auto stats=history.stats();
+ const auto timed=history.gpu_count();
+ const auto blue=RGB(24,91,162),green=RGB(0,117,92);
+ const auto old_font=SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));
+ SetBkMode(dc,TRANSPARENT);
+ auto label=[&](int x,COLORREF color,const wchar_t* text){
+  SetTextColor(dc,color);
+  TextOutW(dc,x,3,text,static_cast<int>(wcslen(text)));
+ };
+ if(!stats.count)label(8,GetSysColor(COLOR_WINDOWTEXT),L"No measured frames");
+ else{
+  wchar_t frame[96]{},gpu[96]{};
+  swprintf_s(frame,L"Frame P95   %.2f ms   (%u frames)",history.percentile_ms(95),unsigned(stats.count));
+  swprintf_s(gpu,L"GPU P95   %.3f ms   (%u samples)",history.gpu_percentile_ms(95),unsigned(timed));
+  label(8,blue,frame);
+  label(rc.right/2,green,timed?gpu:L"GPU timing unavailable");
+ }
+ if(stats.count&&rc.bottom>=74){
+  // Use one actual frame. Independent percentiles are not additive.
+  std::size_t slow=0;
+  for(std::size_t i=1;i<stats.count;++i)if(history.at(i)>history.at(slow))slow=i;
+  const auto t=history.stages_at(slow);
+  if(t.valid(stats.max_ms)){
+   wchar_t detail[160]{};
+   swprintf_s(detail,L"Slowest frame   %.2f ms    |    Present %.2f    Fence %.2f    Other %.2f ms",
+              stats.max_ms,t.present_ms,t.fence_ms,t.other_ms(stats.max_ms));
+   rc.bottom-=18;
+   SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));
+   TextOutW(dc,8,rc.bottom+1,detail,static_cast<int>(wcslen(detail)));
+  }
+ }
+ if(stats.count>1&&rc.bottom>24&&rc.right>1){
+  double scale=(std::max)(stats.max_ms,16.67);
+  for(std::size_t i=0;i<stats.count;++i)scale=(std::max)(scale,history.gpu_at(i));
+  auto line=[&](COLORREF color,bool gpu){
+   HPEN pen=CreatePen(PS_SOLID,1,color);
+   if(!pen)return;
+   auto old=SelectObject(dc,pen);
+   bool continuous=false;
+   for(std::size_t i=0;i<stats.count;++i){
+    const auto ms=gpu?history.gpu_at(i):history.at(i);
+    if(ms<=0){continuous=false;continue;}
+    const int x=int(i*double(rc.right-1)/(stats.count-1));
+    const int y=rc.bottom-2-int(ms/scale*(rc.bottom-23));
+    if(continuous)LineTo(dc,x,y);
+    else{MoveToEx(dc,x,y,nullptr);SetPixelV(dc,x,y,color);}
+    continuous=true;
+   }
+   SelectObject(dc,old);
+   DeleteObject(pen);
+  };
+  line(blue,false);
+  if(timed)line(green,true);
+ }
+ SelectObject(dc,old_font);
+ EndPaint(w,&ps);
+ return 0;
+}
+static LRESULT CALLBACK graph_proc(HWND w,UINT m,WPARAM a,LPARAM b) noexcept {
+ try { return graph_proc_impl(w,m,a,b); }
+ catch(const std::exception& e) {
+  OutputDebugStringA("graph_proc exception: ");OutputDebugStringA(e.what());OutputDebugStringA("\n");
+  try { std::ofstream log(std::filesystem::temp_directory_path()/L"MTBStudioX-startup-error.txt",std::ios::app);log<<"graph_proc message="<<m<<" exception="<<e.what()<<"\n"; } catch(...) {}
+  if(m==WM_CREATE)return -1;
+  PostQuitMessage(1);return 0;
+ } catch(...) {
+  OutputDebugStringA("graph_proc: unknown exception\n");
+  try { std::ofstream log(std::filesystem::temp_directory_path()/L"MTBStudioX-startup-error.txt",std::ios::app);log<<"graph_proc message="<<m<<" unknown exception\n"; } catch(...) {}
+  if(m==WM_CREATE)return -1;
+  PostQuitMessage(1);return 0;
+ }
+}
+
+#include <psapi.h>
+#include "../Core/cpu_monitor.hpp"
+static mtb::CpuMonitor cpu_monitor;
+static bool monitoring=true;
+static double sample_seconds=1.0;
+static HWND interval_control=nullptr;
+static unsigned frames=0;
+static auto sample_start=std::chrono::steady_clock::now();
+static double fps=0;
+static mtb::settings::Capabilities hardware;
+static HWND status_label=nullptr;
+#include <fstream>
+#include <vector>
+#include <iterator>
+#include <filesystem>
+#include <shlobj.h>
+static std::filesystem::path config_path(){
+ PWSTR raw=nullptr;
+ if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&raw)))return {};
+ std::filesystem::path p(raw);CoTaskMemFree(raw);return p/L"MTBStudioX"/L"WindowsNext"/L"settings.txt";
+}
+static void record_resize(unsigned w,unsigned h,mtb::settings::Compute actual,double ms,bool ok){
+ try{
+ auto p=config_path();if(p.empty())return;
+ std::filesystem::create_directories(p.parent_path());p=p.parent_path()/L"image_performance.csv";
+ // Bound the log to approximately 1 MiB; rotate rather than grow indefinitely.
+ if(std::filesystem::exists(p)&&std::filesystem::file_size(p)>1024*1024){
+ auto old=p;old+=L".old";if(!MoveFileExW(p.c_str(),old.c_str(),MOVEFILE_REPLACE_EXISTING))return;
+ }
+ bool header=!std::filesystem::exists(p)||std::filesystem::file_size(p)==0;
+ std::ofstream out(p,std::ios::app);out.imbue(std::locale::classic());
+ if(header)out<<"width,height,provider,elapsed_ms,success\n";
+ out<<w<<','<<h<<','<<(actual==mtb::settings::Compute::GPU?"GPU":actual==mtb::settings::Compute::CPU?"CPU":actual==mtb::settings::Compute::NPU?"NPU":"unknown")<<','<<ms<<','<<ok<<'\n';
+ }catch(...){}
+}
+
+// Caller has confirmed completion or device removal. Invalidate decoded
+// roster results from the previous preview as well as its GPU resources.
+static void reset_character_after_fence(){
+ opponent_loaded=false;stage_background={};stage_layers=0;stage_slots={};stage_config={};
+ stage_camera={};stage_zoom=1;roster_loaded={};roster_attempted={};++roster_generation;
+ fighter_clips_ready={};character_preview.reset_after_fence();
+}
+static bool add_preview_texture(std::uint64_t id,const mtb::RgbaImage& image){
+ using namespace mtb::gpu_lab;
+ Fault fault=Fault::None;
+ if(character_preview.add_texture(viewport,dx12,id,image,nullptr,&fault))return true;
+ // Menu and file-dialog commands may run before the next timer tick.
+ if(!viewport.frame_ready())frame_ok=false;
+ // A preflight limit, invalid input or occupied slot is not an allocation
+ // failure. Only a driver memory error can extend the learned cooldown.
+ if(fault==Fault::Allocation&&dx12.active()){
+  const auto filters=local_ai.gpu_filters();
+  if(filters)filters->update_memory(dx12,true);
+  local_ai.observe_gpu_fault({fault,Method::Original,0,{},true});
+ }
+ return false;
+}
+
+static bool start_resize_pipeline(){
+ try{
+ std::vector<wchar_t> name(32768);
+ DWORD n=GetModuleFileNameW(nullptr,name.data(),static_cast<DWORD>(name.size()));
+ if(!n||n>=name.size())return false;
+ auto p=std::filesystem::path(std::wstring(name.data(),n)).parent_path()/L"resize_rgba.cso";
+ std::ifstream in(p,std::ios::binary);
+ if(!in)return false;
+ std::vector<char> bytes((std::istreambuf_iterator<char>(in)),{});
+ if(!resize_pipeline.start(dx12.device(),bytes.data(),bytes.size()))return false;
+ local_ai.bind_gpu([device=dx12,baseline=resize_pipeline](mtb::gpu_lab::Proposal proposal,const std::atomic<bool>& stop){
+  return mtb::GpuFilters::evaluate(device,baseline,proposal,stop);
+ },mtb::GpuFilters::describe(dx12).identity);
+ return true;
+ }catch(...){return false;}
+}
+static mtb::settings::Preferences preferences;
+static bool request_pacing(){
+ preview_timer.pause();
+ clock_trial={};
+ auto_clock=simulate_clock=scheduled_preview=false;
+ wchar_t mode[16]{};
+ const auto length=GetEnvironmentVariableW(L"MTB_DX12_FRAME_PACING",mode,16);
+ if(length){
+  if(length>=16)return false;
+  scheduled_preview=std::wstring(mode)==L"scheduled";
+  // Exercise the timing decision in the dedicated WARP test process
+  // without impersonating an AMD adapter or changing device history.
+  if(std::wstring(mode)!=L"adaptive")return scheduled_preview||std::wstring(mode)==L"waitable";
+  if(verify_warp){simulate_clock=true;return true;}
+ }
+ using mtb::settings::Compute;
+ auto_clock=!clock_fault&&!verify_warp&&
+    (preferences.compute==Compute::GPU||preferences.compute==Compute::Automatic)&&
+    mtb::is_radeon_890m(dx12)&&local_ai.allow_clock_probe(length!=0)&&mtb::read_uma_memory(dx12).can_resume();
+ return auto_clock;
+}
+static mtb::upscale::RenderPlan thumbnail_plan(){
+ using mtb::settings::Compute;
+ return preferences.compute==Compute::Automatic||preferences.compute==Compute::CPU ?
+  local_ai.render_plan() : mtb::upscale::RenderPlan{};
+}
+static HWND controls[4]{};
+static void refresh_status(){
+ using namespace mtb::settings;
+ const bool waiting=frame_ok&&!character_mode&&gpu_preview.waiting();
+ if(!monitoring){
+  local_ai.preview_metrics({});
+  if(status_label)SetWindowTextW(status_label,!frame_ok?L"Preview stopped. Retry renderer.":
+    waiting?L"Preview waiting for shared memory":L"Performance monitoring disabled");
+  return;
+ }
+ std::wstring text=L"Requested: ";
+ switch(preferences.graphics){case Graphics::DirectX12:text+=L"DX12";break;case Graphics::Vulkan:text+=L"Vulkan";break;case Graphics::OpenGL:text+=L"OpenGL";break;}
+ text+=dx12.active()?L" | Active: DX12":L" | Active: none";
+ text+=L" | Compute: ";
+ switch(resolve(preferences.compute,hardware)){case Compute::CPU:text+=L"CPU";break;case Compute::GPU:text+=L"GPU detected";break;case Compute::NPU:text+=L"NPU detected";break;default:text+=L"Unavailable";break;}
+ if(waiting)text+=L" | Preview waiting for shared memory";
+ else text+=frame_ok?L" | DX12 preview presented":dx12.active()?L" | Preview stopped. Retry renderer.":L" | No active graphics device";
+ const auto filters=local_ai.gpu_filters();
+ std::wstring counters;
+ if(frame_ok&&!character_mode&&imported_image.pixels.empty()){
+  text+=L" | Idle redraws saved "+std::to_wstring(idle_holds)+L" of "+std::to_wstring(idle_ticks);
+  counters=L"DX12   /   Idle   /   "+std::to_wstring(idle_holds)+L" redraws saved";
+ }
+ if(frame_ok&&filters&&filters->live_preview(dx12)&&
+    (preferences.compute==Compute::GPU||preferences.compute==Compute::Automatic)){
+  if(character_mode){
+   const auto& live=character_preview.live();
+   counters=filters->conserving()?L"Live DX12   /   UMA conserve":
+            live.tuner().streaming()?L"Live DX12   /   Stream":L"Live DX12   /   Fresh";
+   counters+=L"   /   "+std::to_wstring(live.reuses())+L" of "+std::to_wstring(live.uploads())+
+             L" uploads reused   /   "+std::to_wstring(live.holds())+L" redraws saved";
+   text+=filters->conserving()?L" | AI live UMA conserve":
+         live.tuner().streaming()?L" | AI live stream":L" | AI live fresh";
+   text+=L" | uploads "+std::to_wstring(live.uploads())+L" reused "+std::to_wstring(live.reuses())+
+         L" held "+std::to_wstring(live.holds())+L" rounds "+std::to_wstring(live.tuner().rounds())+
+         L" switches "+std::to_wstring(live.tuner().switches());
+   if(live.redraws_without_upload())
+    text+=L" | redraws without upload "+std::to_wstring(live.redraws_without_upload());
+   if(live.rescued())text+=L" | upload allocation recoveries "+std::to_wstring(live.rescued());
+  }else if(!imported_image.pixels.empty()){
+   counters=L"Live DX12   /   Image   /   "+std::to_wstring(held_images)+L" redraws saved";
+   text+=L" | AI live image held "+std::to_wstring(held_images);
+   if(gpu_preview.limited())text+=L" | Reduced GPU memory use";
+  }
+ }
+ if(filters&&filters->radeon()&&(preferences.compute==Compute::GPU||preferences.compute==Compute::Automatic)){
+  const auto& ram=filters->last_memory();
+  const std::wstring mode=filters->conserving()?L"conserve":L"adaptive";
+  text+=L" | Radeon 890M UMA "+mode;
+  if(ram.valid()){
+   text+=L" | RAM available MiB "+std::to_wstring(ram.available/mtb::gpu_lab::mib);
+   text+=L" | DXGI free MiB "+std::to_wstring(ram.headroom()/mtb::gpu_lab::mib);
+  }else text+=L" | memory data unavailable";
+  counters+=L"   /   890M UMA "+mode;
+ }
+ local_ai.preview_metrics(std::move(counters));
+ if(frame_ok&&!waiting){
+  text+=L" | Presented FPS: "+std::to_wstring(static_cast<int>(fps));
+  if(history.size())text+=L" | Frame ms: "+std::to_wstring(history.at(history.size()-1));
+ }
+ auto stats=history.stats();if(stats.count){text+=L" | Avg ms: "+std::to_wstring(stats.mean_ms);text+=L" | P95 ms: "+std::to_wstring(history.percentile_ms(95));text+=L" | P99 ms: "+std::to_wstring(history.percentile_ms(99));}
+ if(history.size()&&!waiting&&frame_ok&&dx12.active()&&viewport.gpu_ms()>0)text+=L" | GPU ms: "+std::to_wstring(viewport.gpu_ms());
+ else text+=L" | GPU timing unavailable";
+ text+=L" | Frame samples "+std::to_wstring(history.size())+L" | GPU samples "+std::to_wstring(history.gpu_count());
+ text+=viewport.pacing().enabled()?L" | DXGI pacing waitable":L" | DXGI pacing standard";
+ text+=L" | Deferred ticks "+std::to_wstring(viewport.pacing().deferrals());
+ text+=preview_timer.active()?L" | Playback clock precise":L" | Playback clock window";
+ if(auto_clock||simulate_clock){
+  using Phase=mtb::PreviewClockTrial::Phase;
+  text+=simulate_clock?L" | WARP timing test ":L" | 890M timing ";
+  switch(clock_trial.phase()){
+   case Phase::Observe:text+=L"observing";break;
+   case Phase::Test:text+=L"trial";break;
+   case Phase::Precise:text+=L"improved";break;
+   case Phase::Rest:text+=L"cooldown";break;
+  }
+  text+=L" tests "+std::to_wstring(clock_trial.tests())+L" wins "+std::to_wstring(clock_trial.wins())+
+        L" stops "+std::to_wstring(clock_trial.stops());
+ }else if(clock_fault)text+=clock_saved?L" | Timing fallback saved":L" | Timing fallback this session";
+ DXGI_QUERY_VIDEO_MEMORY_INFO local{},shared{};
+ if(dx12.active()&&dx12.memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL,local))text+=L"\nLocal GPU: "+std::to_wstring(local.CurrentUsage/1048576)+L"/"+std::to_wstring(local.Budget/1048576)+L" MiB";
+ else text+=L"\nLocal GPU: unavailable";
+ if(dx12.active()&&dx12.memory(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,shared))text+=L" | Non-local GPU: "+std::to_wstring(shared.CurrentUsage/1048576)+L"/"+std::to_wstring(shared.Budget/1048576)+L" MiB";
+ PROCESS_MEMORY_COUNTERS pm{};pm.cb=sizeof(pm);
+ if(GetProcessMemoryInfo(GetCurrentProcess(),&pm,sizeof(pm)))text+=L" | App RAM: "+std::to_wstring(pm.WorkingSetSize/1048576)+L" MiB";
+ const double cpu=cpu_monitor.sample();
+ if(cpu>=0)text+=L" | App CPU: "+std::to_wstring(static_cast<int>(cpu))+L"%";else text+=L" | App CPU: unavailable";
+ text+=npu_status==mtb::NpuStatus::Detected?L"\nML adapter detected; NPU runtime unverified":npu_status==mtb::NpuStatus::NotDetected?L"\nNo matching ML adapter detected":L"\nNPU detection unavailable";
+ if(status_label)SetWindowTextW(status_label,text.c_str());
+}
+static HWND combo(HWND w,int y,const wchar_t* label,const wchar_t* const* values,int count){
+ CreateWindowW(L"STATIC",label,WS_CHILD|WS_VISIBLE,20,y,170,24,w,nullptr,nullptr,nullptr);
+ HWND c=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,200,y,350,200,w,nullptr,nullptr,nullptr);
+ for(int i=0;i<count;++i)SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(values[i]));
+ SendMessageW(c,CB_SETCURSEL,0,0);
+ return c;
+}
+static mtb::input::XInputDevices input_devices;
+static HWND input_diagnostics=nullptr;
+static mtb::input::PlayerInputProviders player_providers;
+static mtb::input::ControllerProfiles controller_profiles{};
+static mtb::fighting::MatchRuntime fighting_preview;
+static bool fighting_preview_active=false;
+static bool playback_active(){
+ return character_mode&&(character_playing||fighting_preview_active);
+}
+static std::vector<mtb::sprites::CharacterAnimation> fighting_animations;
+static std::uint64_t fighting_preview_frame=0;
+static double fighting_accumulator=0;
+static std::chrono::steady_clock::time_point fighting_clock{};
+static std::array<mtb::scene2d::Bounds,2> fighting_positions{{{100,0,40,100},{500,0,40,100}}};
+#ifdef MTB_ENABLE_SDL3
+static mtb::input::SdlGamepads sdl_devices;
+#endif
+static std::array<mtb::input::GamepadState,4> selected_inputs{};
+static std::array<mtb::survival::ControlInput,4> mapped_inputs{};
+static mtb::input::HardwareBridge custom_bridge;
+static std::array<mtb::input::HardwareSession,4> custom_sessions{};
+static std::array<HANDLE,4> custom_devices{};
+static std::array<std::array<mtb::input::AxisCalibration,4>,4> custom_calibration{};
+static bool custom_registered=false;
+static constexpr unsigned remap_masks[]={0x1000,0x2000,0x4000,0x8000,0x0100,0x0200,0x0040,0x0080,0x0010,0x0020,1,2,4,8};
+static void refresh_remap(HWND w,unsigned player){
+ if(player>=4)return;
+ const auto& p=controller_profiles[player].mapping;
+ for(unsigned action=0;action<2;++action){
+ auto mask=action?p.attack:p.walk;int selected=-1;
+ for(unsigned i=0;i<sizeof(remap_masks)/sizeof(remap_masks[0]);++i)if(remap_masks[i]==mask)selected=i;
+ SendDlgItemMessageW(w,133+action,CB_SETCURSEL,selected,0);
+ }
+}
+static void refresh_calibration(HWND w){
+ auto p=SendDlgItemMessageW(w,132,CB_GETCURSEL,0,0);
+ auto axis=SendDlgItemMessageW(w,135,CB_GETCURSEL,0,0);
+ if(p<0||p>=4||axis<0||axis>=4)return;
+ const auto& c=custom_calibration[p][axis];
+ SetDlgItemInt(w,136,static_cast<UINT>(c.deadzone*100+0.5),FALSE);
+ CheckDlgButton(w,137,c.inverted?BST_CHECKED:BST_UNCHECKED);
+ SetDlgItemInt(w,138,static_cast<UINT>(controller_profiles[p].mapping.trigger_threshold*100+0.5),FALSE);
+ CheckDlgButton(w,139,controller_profiles[p].mapping.invert_y?BST_CHECKED:BST_UNCHECKED);
+}
+static LRESULT CALLBACK proc_impl(HWND w,UINT m,WPARAM a,LPARAM b){
+ // Disabled buttons do not cancel an already posted command.
+ if(resizing&&m==WM_COMMAND&&HIWORD(a)==BN_CLICKED){
+  for(int id:resize_controls)if(LOWORD(a)==id)return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==local_ai.Menu){local_ai.show();return 0;}
+ if(m==WM_TIMER&&a==local_ai.Timer){
+  local_ai.poll();
+  if(renderer_restart_pending&&!local_ai.study_in_flight()){
+   renderer_restart_pending=false;
+   EnableWindow(GetDlgItem(w,111),TRUE);
+   EnableWindow(controls[0],TRUE);
+   if(!PostMessageW(w,WM_COMMAND,MAKEWPARAM(111,BN_CLICKED),0))refresh_status();
+  }
+  return 0;
+ }
+ static int scroll_y=0;
+ if(m==WM_SIZE){RECT rc{};GetClientRect(w,&rc);SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE|SIF_POS,0,2160,static_cast<UINT>((std::max)(0L,rc.bottom)),scroll_y,0};SetScrollInfo(w,SB_VERT,&si,TRUE);si.fMask=SIF_POS;GetScrollInfo(w,SB_VERT,&si);if(si.nPos!=scroll_y){ScrollWindowEx(w,0,scroll_y-si.nPos,nullptr,nullptr,nullptr,nullptr,SW_SCROLLCHILDREN|SW_INVALIDATE|SW_ERASE);scroll_y=si.nPos;}return 0;}
+ if(m==WM_VSCROLL&&b==0){SCROLLINFO si{sizeof(si),SIF_ALL};if(!GetScrollInfo(w,SB_VERT,&si))return 0;int pos=scroll_y;switch(LOWORD(a)){case SB_LINEUP:pos-=30;break;case SB_LINEDOWN:pos+=30;break;case SB_PAGEUP:pos-=int(si.nPage);break;case SB_PAGEDOWN:pos+=int(si.nPage);break;case SB_THUMBTRACK:case SB_THUMBPOSITION:pos=si.nTrackPos;break;case SB_TOP:pos=0;break;case SB_BOTTOM:pos=si.nMax;break;default:return 0;}si.fMask=SIF_POS;si.nPos=pos;SetScrollInfo(w,SB_VERT,&si,TRUE);GetScrollInfo(w,SB_VERT,&si);ScrollWindowEx(w,0,scroll_y-si.nPos,nullptr,nullptr,nullptr,nullptr,SW_SCROLLCHILDREN|SW_INVALIDATE|SW_ERASE);scroll_y=si.nPos;return 0;}
+ if(m==WM_MOUSEWHEEL){int delta=GET_WHEEL_DELTA_WPARAM(a);for(int i=0;i<std::abs(delta)/WHEEL_DELTA;++i)SendMessageW(w,WM_VSCROLL,delta>0?SB_LINEUP:SB_LINEDOWN,0);return 0;}
+
+ if(m==WM_CREATE){
+ CreateWindowW(L"STATIC",L"Shared project asset browser",WS_CHILD|WS_VISIBLE,20,1730,550,22,w,nullptr,nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL,20,1755,195,24,w,reinterpret_cast<HMENU>(230),nullptr,nullptr);
+ HWND asset_kind_filter=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,225,1755,120,220,w,reinterpret_cast<HMENU>(240),nullptr,nullptr);
+ for(const wchar_t* label:{L"All types",L"Character",L"Stage",L"Background",L"Animation",L"Audio",L"Effect",L"Tile Set",L"Building",L"Road",L"Vehicle",L"UI"})SendMessageW(asset_kind_filter,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+ SendMessageW(asset_kind_filter,CB_SETCURSEL,0,0);
+ HWND asset_sort_filter=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,355,1755,125,160,w,reinterpret_cast<HMENU>(241),nullptr,nullptr);
+ for(const wchar_t* label:{L"Name A-Z",L"Name Z-A",L"ID ascending",L"ID descending"})SendMessageW(asset_sort_filter,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+ SendMessageW(asset_sort_filter,CB_SETCURSEL,0,0);
+ CreateWindowW(L"BUTTON",L"Search",WS_CHILD|WS_VISIBLE,490,1755,80,24,w,reinterpret_cast<HMENU>(231),nullptr,nullptr);
+ CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|WS_VSCROLL|LBS_NOINTEGRALHEIGHT|LBS_NOTIFY|LBS_EXTENDEDSEL,20,1785,540,150,w,reinterpret_cast<HMENU>(232),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Import asset file",WS_CHILD|WS_VISIBLE,20,2090,200,24,w,reinterpret_cast<HMENU>(234),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Delete selected asset",WS_CHILD|WS_VISIBLE,20,2120,200,24,w,reinterpret_cast<HMENU>(236),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Delete selected items",WS_CHILD|WS_VISIBLE,20,2150,200,24,w,reinterpret_cast<HMENU>(244),nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL,230,2120,190,24,w,reinterpret_cast<HMENU>(237),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Rename selected",WS_CHILD|WS_VISIBLE,430,2120,130,24,w,reinterpret_cast<HMENU>(238),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Duplicate selected",WS_CHILD|WS_VISIBLE,430,2150,130,24,w,reinterpret_cast<HMENU>(239),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Import a PNG image or WAV audio file",WS_CHILD|WS_VISIBLE,230,2090,330,24,w,reinterpret_cast<HMENU>(235),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Previous",WS_CHILD|WS_VISIBLE,20,1940,90,24,w,reinterpret_cast<HMENU>(242),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Next",WS_CHILD|WS_VISIBLE,120,1940,90,24,w,reinterpret_cast<HMENU>(243),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Search to refresh assets",WS_CHILD|WS_VISIBLE,220,1940,340,24,w,reinterpret_cast<HMENU>(233),nullptr,nullptr);
+ asset_thumbnail_window=CreateWindowW(L"MTBImagePreview",L"",WS_CHILD|WS_VISIBLE|WS_BORDER,20,1970,540,105,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+ CreateWindowW(L"BUTTON",L"Export stage ZIP",WS_CHILD|WS_VISIBLE,20,1690,220,24,w,reinterpret_cast<HMENU>(199),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Export portable stage",WS_CHILD|WS_VISIBLE,280,1660,220,24,w,reinterpret_cast<HMENU>(198),nullptr,nullptr);
+
+ CreateWindowW(L"BUTTON",L"Save stage",WS_CHILD|WS_VISIBLE,20,1660,120,24,w,reinterpret_cast<HMENU>(196),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Load stage",WS_CHILD|WS_VISIBLE,150,1660,120,24,w,reinterpret_cast<HMENU>(197),nullptr,nullptr);
+
+ CreateWindowW(L"STATIC",L"Layer / depth / X / Y",WS_CHILD|WS_VISIBLE,20,1605,250,20,w,nullptr,nullptr,nullptr);
+ for(unsigned i=0;i<4;++i)CreateWindowW(L"EDIT",i?L"0":L"1",WS_CHILD|WS_VISIBLE|WS_BORDER,20+65*i,1630,60,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(189+i)),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Visible",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,285,1630,80,24,w,reinterpret_cast<HMENU>(193),nullptr,nullptr);CheckDlgButton(w,193,BST_CHECKED);
+ CreateWindowW(L"BUTTON",L"Apply layer",WS_CHILD|WS_VISIBLE,370,1630,100,24,w,reinterpret_cast<HMENU>(194),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Remove",WS_CHILD|WS_VISIBLE,475,1630,80,24,w,reinterpret_cast<HMENU>(195),nullptr,nullptr);
+
+ for(unsigned i=0;i<7;++i){const wchar_t* labels[]={L"Left",L"Right",L"Up",L"Down",L"Zoom +",L"Zoom -",L"Reset"};CreateWindowW(L"BUTTON",labels[i],WS_CHILD|WS_VISIBLE,20+75*i,1570,70,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(182+i)),nullptr,nullptr);}
+ CreateWindowW(L"BUTTON",L"Import stage layer",WS_CHILD|WS_VISIBLE,20,1540,220,24,w,reinterpret_cast<HMENU>(180),nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"0",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,250,1540,70,24,w,reinterpret_cast<HMENU>(181),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Depth 0-100",WS_CHILD|WS_VISIBLE,330,1540,150,24,w,nullptr,nullptr,nullptr);
+
+ for(unsigned team=0;team<2;++team)CreateWindowW(L"BUTTON",team?L"Assign P2 roster asset":L"Assign P1 roster asset",WS_CHILD|WS_VISIBLE,20+270*team,1500,250,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(178+team)),nullptr,nullptr);
+ try{auto p=config_path();if(!p.empty()){mtb::config_utf8::read(p.parent_path()/L"fighter_roster.cfg",mtb::fighting::load_roster,roster_config);}}catch(...){}
+
+ CreateWindowW(L"STATIC",L"Animation ranges: idle / walk / run / attack (first, count)",WS_CHILD|WS_VISIBLE,20,1410,550,20,w,nullptr,nullptr,nullptr);
+ for(unsigned team=0;team<2;++team){
+ for(unsigned i=0;i<8;++i)CreateWindowW(L"EDIT",i%2?L"1":L"0",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,20+55*i,1435+30*team,50,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(clip_field_base+team*8+i)),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",team?L"Apply P2":L"Apply P1",WS_CHILD|WS_VISIBLE,465,1435+30*team,100,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(176+team)),nullptr,nullptr);
+ }
+ CreateWindowW(L"BUTTON",L"Import P2 sprite",WS_CHILD|WS_VISIBLE,20,1360,180,24,w,reinterpret_cast<HMENU>(152),nullptr,nullptr);
+ for(unsigned i=0;i<3;++i)CreateWindowW(L"EDIT",i==2?L"100":L"1",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,210+65*i,1360,60,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(153+i)),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"P2 columns / rows / ms",WS_CHILD|WS_VISIBLE,210,1385,250,20,w,nullptr,nullptr,nullptr);
+
+ for(unsigned i=0;i<2;++i){HWND bar=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,20+270*i,1330,250,20,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(150+i)),nullptr,nullptr);InvalidateRect(bar,nullptr,TRUE);}
+ for(unsigned team=0;team<2;++team){
+ HWND c=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,20+270*team,1300,130,180,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(146+team)),nullptr,nullptr);
+ for(unsigned i=0;i<6;++i){auto name=L"Fighter "+std::to_wstring(i+1);SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));}SendMessageW(c,CB_SETCURSEL,0,0);
+ CreateWindowW(L"BUTTON",team?L"P2 select":L"P1 select",WS_CHILD|WS_VISIBLE,155+270*team,1300,100,24,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(148+team)),nullptr,nullptr);
+ }
+ HWND team_format=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,20,1270,110,140,w,reinterpret_cast<HMENU>(144),nullptr,nullptr);
+ for(const wchar_t* n:{L"1v1",L"3v3",L"6v6"})SendMessageW(team_format,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(n));SendMessageW(team_format,CB_SETCURSEL,0,0);
+ CreateWindowW(L"BUTTON",L"Auto replacement",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,140,1270,170,24,w,reinterpret_cast<HMENU>(145),nullptr,nullptr);CheckDlgButton(w,145,BST_CHECKED);
+ CreateWindowW(L"BUTTON",L"Fighting test",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,20,1240,140,24,w,reinterpret_cast<HMENU>(142),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Fighting preview inactive",WS_CHILD|WS_VISIBLE,165,1240,400,24,w,reinterpret_cast<HMENU>(143),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Controller test: waiting",WS_CHILD|WS_VISIBLE,20,1190,550,48,w,reinterpret_cast<HMENU>(141),nullptr,nullptr);
+ HWND axis=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,20,1160,100,160,w,reinterpret_cast<HMENU>(135),nullptr,nullptr);
+ for(const wchar_t* n:{L"Left X",L"Left Y",L"Right X",L"Right Y"})SendMessageW(axis,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(n));
+ SendMessageW(axis,CB_SETCURSEL,0,0);
+ CreateWindowW(L"STATIC",L"Deadzone %",WS_CHILD|WS_VISIBLE,125,1140,100,20,w,nullptr,nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"5",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,125,1160,70,24,w,reinterpret_cast<HMENU>(136),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Invert axis",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,200,1160,100,24,w,reinterpret_cast<HMENU>(137),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Trigger %",WS_CHILD|WS_VISIBLE,305,1140,100,20,w,nullptr,nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"50",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,305,1160,65,24,w,reinterpret_cast<HMENU>(138),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Invert look Y",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,375,1160,110,24,w,reinterpret_cast<HMENU>(139),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Apply",WS_CHILD|WS_VISIBLE,490,1160,65,24,w,reinterpret_cast<HMENU>(140),nullptr,nullptr);
+ const wchar_t* names[]={L"A / South",L"B / East",L"X / West",L"Y / North",L"LB",L"RB",L"L3",L"R3",L"Start",L"Select",L"D-pad Up",L"D-pad Down",L"D-pad Left",L"D-pad Right"};
+ for(unsigned i=0;i<3;++i){
+ HWND c=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,20+180*i,1120,170,220,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(132+i)),nullptr,nullptr);
+ if(i==0){for(const wchar_t* p:{L"Player 1",L"Player 2",L"Player 3",L"Player 4"})SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(p));SendMessageW(c,CB_SETCURSEL,0,0);}
+ else{for(auto name:names)SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));CreateWindowW(L"STATIC",i==1?L"Walk button":L"Attack button",WS_CHILD|WS_VISIBLE,20+180*i,1100,170,20,w,nullptr,nullptr,nullptr);}
+ }
+#ifdef MTB_ENABLE_SDL3
+ if(sdl_devices.start()){
+ try {auto p=config_path();if(!p.empty()){std::ifstream mappings(p.parent_path()/L"gamecontrollerdb.txt");if(mappings)sdl_devices.load_mappings(mappings);}}catch(...){}
+ }
+#endif
+ for(unsigned i=0;i<4;++i){
+ int x=20+140*i;
+ std::wstring label=L"P"+std::to_wstring(i+1)+L" provider";
+ CreateWindowW(L"STATIC",label.c_str(),WS_CHILD|WS_VISIBLE,x,1048,135,20,w,nullptr,nullptr,nullptr);
+ HWND c=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,x,1068,135,160,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(128+i)),nullptr,nullptr);
+ if(c){for(const wchar_t* name:{L"Automatic",L"XInput",L"SDL",L"Custom HID",L"Disabled"})SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));SendMessageW(c,CB_SETCURSEL,0,0);}
+ }
+ for(auto& profile:controller_profiles)for(auto& axis:profile.axes)axis={0,2048,4095,0.05,false};
+ try{auto p=config_path();if(!p.empty()){std::ifstream in(p.parent_path()/L"controllers.cfg");if(in)mtb::input::load_profiles(in,controller_profiles);}}catch(...){}
+ for(unsigned i=0;i<4;++i){custom_calibration[i]=controller_profiles[i].axes;player_providers.select(i,controller_profiles[i].provider);SendDlgItemMessageW(w,128+i,CB_SETCURSEL,static_cast<WPARAM>(controller_profiles[i].provider),0);}
+ try{auto p=config_path();if(!p.empty()){std::ifstream in(p.parent_path()/L"fighter_animation.cfg");if(in)mtb::fighting::load_animation_config(in,fighter_config);}}catch(...){}
+ for(unsigned team=0;team<2;++team)for(unsigned i=0;i<4;++i){SetDlgItemInt(w,clip_field_base+team*8+i*2,fighter_config[team][i].first,FALSE);SetDlgItemInt(w,clip_field_base+1+team*8+i*2,fighter_config[team][i].count,FALSE);}
+ refresh_remap(w,0);refresh_calibration(w);
+ CreateWindowW(L"BUTTON",L"Custom HID (vendor FF00/1)",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,20,1020,300,24,w,reinterpret_cast<HMENU>(127),nullptr,nullptr);
+ input_diagnostics=CreateWindowW(L"STATIC",L"Controllers: scanning",WS_CHILD|WS_VISIBLE,20,995,550,24,w,nullptr,nullptr,nullptr);
+ SetTimer(w,3,10,nullptr);
+ SetTimer(w,4,60000,nullptr); // one-minute project recovery checkpoint
+ hardware=mtb::settings::detect_windows();
+ npu_status=mtb::detect_npu();
+ mtb::register_dx12(engines,dx12,hardware.dx12);
+ try {auto p=config_path();if(!p.empty()){std::ifstream in(p);mtb::settings::load(in,preferences);}}catch(...){}
+ if(!hybrid_engine.configure(preferences)){
+  MessageBoxW(w,L"Hybrid Engine rejected the saved settings; defaults will be used.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);
+  preferences=mtb::settings::Preferences{};
+  hybrid_engine.configure(preferences);
+ }
+ mtb::sim_make::ProjectSetup initial_project;
+ initial_project.project_name="Untitled Project";
+ initial_project.engine=sim_make_engines.selected();
+ initial_project.physics=preferences.physics==mtb::settings::Physics::PhysX?mtb::stage::PhysicsProvider::PhysX:mtb::stage::PhysicsProvider::MTBX;
+ initial_project.online_enabled=preferences.online;
+ if(!hybrid_engine.create_project(initial_project)){
+  MessageBoxW(w,L"Hybrid Engine project session could not be initialized.",L"Hybrid Engine",MB_OK|MB_ICONERROR);
+  return -1;
+ }
+ try{local_ai.initialize(w,config_path());}catch(...){ /* AI is optional at startup. */ }
+ const wchar_t* graphics[]={L"DirectX 12 (requested)",L"Vulkan (not connected)",L"OpenGL (not connected)"};
+ const wchar_t* physics[]={L"MTBX V1 (not connected)",L"MTBX V2 Pro (not connected)",L"MTBX V3 Evolution (not connected)",L"PhysX (not connected)"};
+ const wchar_t* compute[]={L"Automatic",L"CPU",L"GPU",L"NPU"};
+ const wchar_t* online[]={L"Offline",L"Online optional"};
+ controls[0]=combo(w,20,L"Graphics API",graphics,3);controls[1]=combo(w,60,L"Physics provider",physics,4);controls[2]=combo(w,100,L"Compute preference",compute,4);controls[3]=combo(w,140,L"Connectivity",online,2);
+ SetWindowLongPtrW(controls[3],GWLP_ID,3203);
+ SetWindowLongPtrW(controls[2],GWLP_ID,3204);
+ SendMessageW(controls[0],CB_SETCURSEL,static_cast<int>(preferences.graphics),0);
+ SendMessageW(controls[1],CB_SETCURSEL,static_cast<int>(preferences.physics),0);
+ SendMessageW(controls[2],CB_SETCURSEL,static_cast<int>(preferences.compute),0);
+ SendMessageW(controls[3],CB_SETCURSEL,preferences.online?1:0,0);
+ CreateWindowW(L"BUTTON",L"Performance monitoring",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,20,170,240,24,w,reinterpret_cast<HMENU>(101),nullptr,nullptr);
+ monitoring=preferences.monitoring;
+ CheckDlgButton(w,101,monitoring?BST_CHECKED:BST_UNCHECKED);
+ interval_control=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,290,170,180,140,w,reinterpret_cast<HMENU>(102),nullptr,nullptr);
+ for(auto label:{L"0.5 seconds",L"1 second",L"2 seconds",L"5 seconds"})SendMessageW(interval_control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+ const double startup_intervals[]={0.5,1.0,2.0,5.0};
+ sample_seconds=startup_intervals[preferences.interval];
+ SendMessageW(interval_control,CB_SETCURSEL,preferences.interval,0);
+ CreateWindowW(L"BUTTON",L"Export CSV",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,480,170,120,24,w,reinterpret_cast<HMENU>(103),nullptr,nullptr);
+ status_label=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE,20,250,600,55,w,reinterpret_cast<HMENU>(3221),nullptr,nullptr);
+ hybrid_engine.set_audio_backend(&wasapi_audio_backend);
+  audio_event_control=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,330,280,170,220,w,reinterpret_cast<HMENU>(172),nullptr,nullptr);
+  for(const wchar_t* event_name:{L"Fighting strike",L"Fighting finisher",L"Fighting stage hazard",L"Fighting combo",L"Fighting block",L"Fighting damage",L"Platformer jump",L"Platformer land",L"Platformer collect",L"Platformer transform",L"Platformer ability",L"Platformer enemy hit",L"Horror door",L"Horror threat",L"Horror ambience",L"Horror footstep",L"Horror item pickup",L"Horror puzzle",L"Horror heartbeat",L"Horror enemy attack",L"SIM MAKE transit",L"SIM MAKE construction",L"SIM MAKE alert",L"SIM MAKE station",L"SIM MAKE vehicle",L"SIM MAKE budget alert",L"SIM MAKE milestone",L"UI confirm",L"UI cancel"})SendMessageW(audio_event_control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(event_name));
+  SendMessageW(audio_event_control,CB_SETCURSEL,0,0);
+  CreateWindowW(L"BUTTON",L"Import WAV sound",WS_CHILD|WS_VISIBLE,510,280,130,24,w,reinterpret_cast<HMENU>(171),nullptr,nullptr);
+ audio_device_control=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,20,280,300,160,w,reinterpret_cast<HMENU>(170),nullptr,nullptr);
+ {
+  const auto devices=hybrid_engine.audio().devices();
+  int selected=-1;
+  for(std::size_t i=0;i<devices.size();++i){
+   const auto& device=devices[i];
+   std::wstring label(device.name.begin(),device.name.end());
+   if(device.is_default)label+=L" (Default)";
+   SendMessageW(audio_device_control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
+   if(device.is_default)selected=static_cast<int>(i);
+  }
+  if(selected<0&&!devices.empty())selected=0;
+  if(selected>=0){
+   SendMessageW(audio_device_control,CB_SETCURSEL,selected,0);
+   const auto& device=devices[static_cast<std::size_t>(selected)];
+   auto audio_format=device.preferred;audio_format.frames_per_buffer=480;
+   if(hybrid_engine.configure_audio_output(device.id,audio_format)&&hybrid_engine.start_audio())
+    SetWindowTextW(status_label,L"Hybrid Engine ready. Windows audio output connected.");
+   else SetWindowTextW(status_label,L"Hybrid Engine ready. Audio output could not be started.");
+  }else SetWindowTextW(status_label,L"Hybrid Engine ready. No active audio output device found.");
+ }
+ if(verify_warp)dx12.start_warp();else hybrid_engine.start_graphics();
+ if(dx12.active())start_resize_pipeline();
+ graph_window=CreateWindowW(L"MTBFrameGraph",L"",WS_CHILD|WS_VISIBLE|WS_BORDER,20,565,580,90,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+ viewport_window=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE,20,315,580,240,w,nullptr,nullptr,nullptr);
+ if(viewport_window)previous_viewport_proc=reinterpret_cast<WNDPROC>(
+  SetWindowLongPtrW(viewport_window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(preview_window_proc)));
+ if(viewport_window&&dx12.active()&&viewport.start(dx12,viewport_window,580,240,request_pacing()))frame_ok=viewport.clear_frame(dx12,monitoring);
+ if(frame_ok){sample_start=std::chrono::steady_clock::now();SetTimer(w,1,16,nullptr);}
+ refresh_status();
+ CreateWindowW(L"STATIC",L"Hybrid Engine",WS_CHILD|WS_VISIBLE,20,190,125,24,w,nullptr,nullptr,nullptr);
+ sim_make_engine_control=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,145,190,255,160,w,reinterpret_cast<HMENU>(141),nullptr,nullptr);
+ for(const wchar_t* name:{L"Fighting / Beat-'em-up",L"Platformer / Metroidvania",L"Survival Horror",L"SIM MAKE"})SendMessageW(sim_make_engine_control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+ SendMessageW(sim_make_engine_control,CB_SETCURSEL,static_cast<int>(sim_make_engines.selected()),0);
+  CreateWindowW(L"STATIC",L"Project name",WS_CHILD|WS_VISIBLE,20,220,120,24,w,nullptr,nullptr,nullptr);
+  project_name_control=CreateWindowW(L"EDIT",L"Untitled Project",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL,145,220,255,24,w,nullptr,nullptr,nullptr);
+  CreateWindowW(L"BUTTON",L"Create project",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,410,220,190,24,w,reinterpret_cast<HMENU>(159),nullptr,nullptr);
+  CreateWindowW(L"BUTTON",L"Save project",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,20,245,140,24,w,reinterpret_cast<HMENU>(160),nullptr,nullptr);
+  CreateWindowW(L"BUTTON",L"Load project",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,170,245,140,24,w,reinterpret_cast<HMENU>(161),nullptr,nullptr);
+  CreateWindowW(L"BUTTON",L"Recover autosave",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,320,245,160,24,w,reinterpret_cast<HMENU>(162),nullptr,nullptr);
+   CreateWindowW(L"BUTTON",L"Ray tracing status",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,410,195,190,26,w,reinterpret_cast<HMENU>(110),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Character preview",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,20,285,200,26,w,reinterpret_cast<HMENU>(112),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Grid C/R/ms",WS_CHILD|WS_VISIBLE,210,285,85,26,w,nullptr,nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"1",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,295,285,40,26,w,reinterpret_cast<HMENU>(113),nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"1",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,340,285,40,26,w,reinterpret_cast<HMENU>(114),nullptr,nullptr);
+ CreateWindowW(L"EDIT",L"100",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,385,285,50,26,w,reinterpret_cast<HMENU>(115),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Play",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,20,255,70,25,w,reinterpret_cast<HMENU>(116),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Pause",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,95,255,70,25,w,reinterpret_cast<HMENU>(117),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Stop",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,170,255,70,25,w,reinterpret_cast<HMENU>(118),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Speed",WS_CHILD|WS_VISIBLE,250,255,55,25,w,nullptr,nullptr,nullptr);
+ HWND speed_control=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,310,255,110,160,w,reinterpret_cast<HMENU>(119),nullptr,nullptr);
+ for(auto label:{L"0.25x",L"0.5x",L"1x",L"2x",L"4x"})SendMessageW(speed_control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+ SendMessageW(speed_control,CB_SETCURSEL,2,0);
+ CreateWindowW(L"BUTTON",L"Loop",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,435,255,100,25,w,reinterpret_cast<HMENU>(120),nullptr,nullptr);
+ CheckDlgButton(w,120,BST_CHECKED);
+ CreateWindowW(L"BUTTON",L"<",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,535,255,30,25,w,reinterpret_cast<HMENU>(121),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L">",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,570,255,30,25,w,reinterpret_cast<HMENU>(122),nullptr,nullptr);
+ CreateWindowW(L"SCROLLBAR",L"",WS_CHILD|WS_VISIBLE|SBS_HORZ,20,935,215,22,w,reinterpret_cast<HMENU>(124),nullptr,nullptr);
+ CreateWindowW(L"STATIC",L"Directions",WS_CHILD|WS_VISIBLE,20,965,95,25,w,nullptr,nullptr,nullptr);
+ HWND facing_count=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,115,965,75,130,w,reinterpret_cast<HMENU>(125),nullptr,nullptr);
+ for(auto label:{L"1",L"4",L"8"})SendMessageW(facing_count,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+ SendMessageW(facing_count,CB_SETCURSEL,0,0);
+ CreateWindowW(L"STATIC",L"Facing",WS_CHILD|WS_VISIBLE,210,965,60,25,w,nullptr,nullptr,nullptr);
+ HWND facing_pick=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,270,965,90,180,w,reinterpret_cast<HMENU>(126),nullptr,nullptr);
+ SendMessageW(facing_pick,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"0"));
+ SendMessageW(facing_pick,CB_SETCURSEL,0,0);
+ CreateWindowW(L"STATIC",L"Frame: -",WS_CHILD|WS_VISIBLE,245,935,185,26,w,reinterpret_cast<HMENU>(123),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Retry renderer",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,440,285,160,26,w,reinterpret_cast<HMENU>(111),nullptr,nullptr);
+ image_preview=CreateWindowW(L"MTBImagePreview",L"",WS_CHILD|WS_VISIBLE|WS_BORDER,20,745,580,180,w,nullptr,GetModuleHandleW(nullptr),nullptr);
+ resolution_control=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,20,705,180,220,w,reinterpret_cast<HMENU>(106),nullptr,nullptr);
+ for(auto label:{L"720p",L"1080p",L"1440p",L"4K",L"8K",L"10K",L"12K",L"Custom"})SendMessageW(resolution_control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+ SendMessageW(resolution_control,CB_SETCURSEL,1,0);
+ width_control=CreateWindowW(L"EDIT",L"1920",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,210,705,90,26,w,reinterpret_cast<HMENU>(3201),nullptr,nullptr);
+ height_control=CreateWindowW(L"EDIT",L"1080",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER,310,705,90,26,w,reinterpret_cast<HMENU>(3202),nullptr,nullptr);
+ EnableWindow(width_control,FALSE);EnableWindow(height_control,FALSE);
+ CreateWindowW(L"BUTTON",L"Resize image",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,420,705,180,28,w,reinterpret_cast<HMENU>(107),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Cancel result",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,440,935,160,26,w,reinterpret_cast<HMENU>(109),nullptr,nullptr);
+ EnableWindow(GetDlgItem(w,109),FALSE);
+ CreateWindowW(L"BUTTON",L"Export PNG",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,440,665,160,28,w,reinterpret_cast<HMENU>(108),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Import image",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,280,665,150,28,w,reinterpret_cast<HMENU>(105),nullptr,nullptr);
+ CreateWindowW(L"BUTTON",L"Test selected upscaler",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,20,665,240,28,w,reinterpret_cast<HMENU>(104),nullptr,nullptr);
+ return 0;}
+ if(m==WM_COMMAND&&LOWORD(a)==239&&HIWORD(a)==BN_CLICKED){
+  const auto list=GetDlgItem(w,232);const auto index=SendMessageW(list,LB_GETCURSEL,0,0);
+  if(index==LB_ERR){SetDlgItemTextW(w,235,L"Select an asset first.");return 0;}
+  const auto id=SendMessageW(list,LB_GETITEMDATA,index,0);if(id==LB_ERR)return 0;
+  wchar_t name[129]{};int length=GetDlgItemTextW(w,237,name,129);
+  if(length<=0){
+   const auto* selected=hybrid_project_session.assets().find(static_cast<std::uint64_t>(id));
+   if(!selected)return 0;
+   const auto suggestion=selected->logical_name+" Copy";
+   const int needed=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,suggestion.data(),static_cast<int>(suggestion.size()),name,128);
+   if(needed<=0||needed>=129){SetDlgItemTextW(w,235,L"Enter a duplicate name.");return 0;}
+   name[needed]=L'\0';length=needed;
+  }
+  const int needed=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,length,nullptr,0,nullptr,nullptr);
+  if(needed<=0||needed>512){SetDlgItemTextW(w,235,L"Name contains invalid characters.");return 0;}
+  std::string utf8(static_cast<std::size_t>(needed),'\0');
+  if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,length,utf8.data(),needed,nullptr,nullptr)!=needed)return 0;
+  std::uint64_t duplicate_id=0;
+  if(!hybrid_engine.duplicate_project_asset(static_cast<std::uint64_t>(id),utf8,duplicate_id)){
+   SetDlgItemTextW(w,235,L"Duplicate failed. Check project folder and asset state.");return 0;
+  }
+  SendMessageW(w,WM_COMMAND,MAKEWPARAM(231,BN_CLICKED),0);
+  SetDlgItemTextW(w,235,L"Asset duplicated with an independent file and new ID.");return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==238&&HIWORD(a)==BN_CLICKED){
+  const auto list=GetDlgItem(w,232);const auto index=SendMessageW(list,LB_GETCURSEL,0,0);
+  if(index==LB_ERR){SetDlgItemTextW(w,235,L"Select an asset first.");return 0;}
+  const auto id=SendMessageW(list,LB_GETITEMDATA,index,0);if(id==LB_ERR)return 0;
+  wchar_t name[129]{};const int length=GetDlgItemTextW(w,237,name,129);
+  if(length<=0||length>128){SetDlgItemTextW(w,235,L"Enter a name (1–128 characters).");return 0;}
+  const int needed=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,length,nullptr,0,nullptr,nullptr);
+  if(needed<=0||needed>512){SetDlgItemTextW(w,235,L"Name contains invalid characters.");return 0;}
+  std::string utf8(static_cast<std::size_t>(needed),'\0');
+  if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,length,utf8.data(),needed,nullptr,nullptr)!=needed||
+     !hybrid_engine.rename_project_asset(static_cast<std::uint64_t>(id),utf8)){
+   SetDlgItemTextW(w,235,L"Rename failed. Check the name and asset state.");return 0;
+  }
+  SendMessageW(w,WM_COMMAND,MAKEWPARAM(231,BN_CLICKED),0);
+  SetDlgItemTextW(w,235,L"Asset renamed. Stable ID and file references preserved.");return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==244&&HIWORD(a)==BN_CLICKED){
+  const auto list=GetDlgItem(w,232);
+  const auto count=SendMessageW(list,LB_GETSELCOUNT,0,0);
+  if(count<=0){SetDlgItemTextW(w,235,L"Select one or more assets first.");return 0;}
+  std::vector<int> selected(static_cast<std::size_t>(count));
+  if(SendMessageW(list,LB_GETSELITEMS,selected.size(),reinterpret_cast<LPARAM>(selected.data()))!=count)return 0;
+  if(MessageBoxW(w,L"Delete all selected assets and their project files? Audio assets bound to sound events will be skipped.",L"Delete selected assets",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES)return 0;
+  unsigned removed=0,skipped=0;
+  for(const auto index:selected){
+   const auto id=SendMessageW(list,LB_GETITEMDATA,index,0);
+   if(id!=LB_ERR&&hybrid_engine.remove_project_asset(static_cast<std::uint64_t>(id)))++removed;else ++skipped;
+  }
+  SendMessageW(w,WM_COMMAND,MAKEWPARAM(231,BN_CLICKED),0);
+  const auto status=std::to_wstring(removed)+L" deleted; "+std::to_wstring(skipped)+L" skipped (referenced or unavailable).";
+  SetDlgItemTextW(w,235,status.c_str());return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==236&&HIWORD(a)==BN_CLICKED){
+  const auto list=GetDlgItem(w,232);const auto index=SendMessageW(list,LB_GETCURSEL,0,0);
+  if(index==LB_ERR){SetDlgItemTextW(w,235,L"Select an asset first.");return 0;}
+  const auto id=SendMessageW(list,LB_GETITEMDATA,index,0);
+  if(id==LB_ERR||MessageBoxW(w,L"Delete this asset and its project file? Audio assets bound to sound events cannot be deleted.",L"Delete project asset",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES)return 0;
+  if(!hybrid_engine.remove_project_asset(static_cast<std::uint64_t>(id))){
+   SetDlgItemTextW(w,235,L"Asset not deleted: it may be referenced, pending, or outside the project folder.");return 0;
+  }
+  SendMessageW(w,WM_COMMAND,MAKEWPARAM(231,BN_CLICKED),0);
+  SetDlgItemTextW(w,235,L"Asset and project file deleted.");return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==232&&HIWORD(a)==LBN_SELCHANGE){
+  const auto list=GetDlgItem(w,232);const auto index=SendMessageW(list,LB_GETCURSEL,0,0);
+  asset_browser_thumb={};
+  if(index!=LB_ERR){
+   const auto id=SendMessageW(list,LB_GETITEMDATA,index,0);
+   const auto* asset=id==LB_ERR?nullptr:hybrid_project_session.assets().find(static_cast<std::uint64_t>(id));
+   if(asset&&asset->state==mtb::sim_make::AssetState::Imported&&asset->kind!=mtb::sim_make::AssetKind::Audio&&!active_project_file.empty()){
+    const auto path=active_project_file.parent_path()/std::filesystem::u8path(asset->relative_source);
+    MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);mtb::RgbaImage decoded;
+    const auto hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    if((SUCCEEDED(hr)||hr==RPC_E_CHANGED_MODE)&&GlobalMemoryStatusEx(&memory)){
+     {Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+      if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))&&
+       mtb::load_image_bounded(factory.Get(),path.c_str(),memory.ullAvailPhys,64ull*1024ull*1024ull,decoded))make_thumb(decoded,asset_browser_thumb);}
+     if(SUCCEEDED(hr))CoUninitialize();
+    }
+   }
+  }
+  if(asset_thumbnail_window)InvalidateRect(asset_thumbnail_window,nullptr,TRUE);
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==232&&HIWORD(a)==LBN_DBLCLK){
+  if(active_project_file.empty()||resizing||character_mode){SetDlgItemTextW(w,235,L"Save project and exit character preview or processing first.");return 0;}
+  const auto list=GetDlgItem(w,232);const auto index=SendMessageW(list,LB_GETCURSEL,0,0);if(index==LB_ERR)return 0;
+  const auto id=SendMessageW(list,LB_GETITEMDATA,index,0);if(id==LB_ERR)return 0;
+  const auto* asset=hybrid_project_session.assets().find(static_cast<std::uint64_t>(id));
+  if(!asset||asset->state!=mtb::sim_make::AssetState::Imported)return 0;
+  const auto path=active_project_file.parent_path()/std::filesystem::u8path(asset->relative_source);
+  if(asset->kind==mtb::sim_make::AssetKind::Audio){
+   std::ifstream in(path,std::ios::binary|std::ios::ate);if(!in){SetDlgItemTextW(w,235,L"Audio asset file not found.");return 0;}
+   const auto length=in.tellg();if(length<12||length>static_cast<std::streamoff>(128ull*1024ull*1024ull)){SetDlgItemTextW(w,235,L"Audio asset size invalid.");return 0;}
+   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));in.seekg(0);
+   if(!in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()))||
+      !hybrid_engine.load_voice_line_asset(static_cast<std::uint64_t>(id),bytes)){
+    SetDlgItemTextW(w,235,L"Audio decode failed; previous voice line preserved.");return 0;
+   }
+   const auto voice=hybrid_engine.play_voice_line();
+   SetDlgItemTextW(w,235,voice.valid()?L"Voice line loaded and playing.":L"Voice line loaded; playback could not start.");
+   return 0;
+  }
+  MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+  mtb::RgbaImage decoded;
+  const auto hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  if(FAILED(hr)&&hr!=RPC_E_CHANGED_MODE)return 0;
+  bool ok=false;
+  {Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+   if(GlobalMemoryStatusEx(&memory)&&SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))
+    ok=mtb::load_image_bounded(factory.Get(),path.c_str(),memory.ullAvailPhys,imported_image.pixels.size()+resized_image.pixels.size(),decoded);}
+  if(SUCCEEDED(hr))CoUninitialize();
+  if(!ok){SetDlgItemTextW(w,235,L"Preview decode failed; previous image retained.");return 0;}
+  if(frame_ok&&viewport.frame_ready()){gpu_preview.reset();held_images=0;}
+  imported_image=std::move(decoded);resized_image={};processed_thumb={};make_thumb(imported_image,original_thumb);
+  InvalidateRect(image_preview,nullptr,TRUE);
+  SetDlgItemTextW(w,235,L"Image loaded into editor preview.");return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==234&&HIWORD(a)==BN_CLICKED){
+  if(active_project_file.empty()){SetDlgItemTextW(w,235,L"Save the project first.");return 0;}
+  auto& pipeline=hybrid_engine.asset_imports();
+  if(pipeline.busy()){SetDlgItemTextW(w,235,L"Import already running.");return 0;}
+  std::vector<wchar_t> file(32768,0);OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;
+  dialog.lpstrFile=file.data();dialog.nMaxFile=static_cast<DWORD>(file.size());dialog.lpstrFilter=L"PNG or WAV\0*.png;*.wav\0\0";dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+  if(!GetOpenFileNameW(&dialog))return 0;
+  const std::filesystem::path source(file.data());auto ext=source.extension().wstring();
+  std::transform(ext.begin(),ext.end(),ext.begin(),[](wchar_t c){return c>=L'A'&&c<=L'Z'?c+32:c;});
+  if(ext!=L".png"&&ext!=L".wav"){SetDlgItemTextW(w,235,L"Unsupported file type.");return 0;}
+  std::uint64_t id=1;while(hybrid_project_session.assets().find(id))++id;
+  const auto relative=std::string("Assets/import_")+std::to_string(id)+(ext==L".png"?".png":".wav");
+  const auto destination=active_project_file.parent_path()/relative;
+  mtb::sim_make::AssetRecord record{id,hybrid_project_session.setup().engine,ext==L".png"?mtb::sim_make::AssetKind::Background:mtb::sim_make::AssetKind::Audio,"Import "+std::to_string(id),relative,"",mtb::sim_make::AssetState::Pending};
+  const bool started=pipeline.start(hybrid_project_session,record,[source,destination,ext](){
+   std::ifstream in(source,std::ios::binary|std::ios::ate);const auto size=in.tellg();
+   if(size<12||size>static_cast<std::streamoff>(128ull*1024*1024))throw std::runtime_error("Invalid asset size");
+   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));in.seekg(0);
+   if(!in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size())))throw std::runtime_error("Read failed");
+   if(ext==L".wav"){mtb::audio::DecodedWav wav;if(!mtb::audio::decode_wav(bytes,wav))throw std::runtime_error("Invalid WAV");}
+   else {
+    const unsigned char signature[]={137,80,78,71,13,10,26,10};
+    if(!std::equal(signature,signature+8,bytes.begin()))throw std::runtime_error("Invalid PNG signature");
+    const HRESULT initialized=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    if(FAILED(initialized))throw std::runtime_error("COM initialization failed");
+    struct ComScope{~ComScope(){CoUninitialize();}} com_scope;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))throw std::runtime_error("WIC initialization failed");
+    MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+    mtb::RgbaImage decoded;
+    if(!GlobalMemoryStatusEx(&memory)||!mtb::load_image_bounded(factory.Get(),source.c_str(),memory.ullAvailPhys,bytes.size(),decoded))throw std::runtime_error("PNG decode failed or memory limit exceeded");
+   }
+   std::uint64_t hash=14695981039346656037ull;for(auto byte:bytes){hash^=byte;hash*=1099511628211ull;}
+   std::filesystem::create_directories(destination.parent_path());
+   if(!std::filesystem::copy_file(source,destination,std::filesystem::copy_options::none))throw std::runtime_error("Copy failed");
+   return mtb::hybrid::DecodedAsset<std::vector<std::uint8_t>>{std::move(bytes),"fnv1a64:"+std::to_string(hash)};
+  });
+  SetDlgItemTextW(w,235,started?L"Import running...":L"Import could not start.");return 0;
+ }
+ if(m==WM_COMMAND&&HIWORD(a)==BN_CLICKED&&(LOWORD(a)==242||LOWORD(a)==243)){
+  if(LOWORD(a)==242){asset_browser_offset=asset_browser_offset>=100?asset_browser_offset-100:0;}
+  else if(asset_browser_offset<=static_cast<std::size_t>(-1)-100)asset_browser_offset+=100;
+  asset_browser_navigating=true;SendMessageW(w,WM_COMMAND,MAKEWPARAM(231,BN_CLICKED),0);asset_browser_navigating=false;return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==231&&HIWORD(a)==BN_CLICKED){
+  if(!asset_browser_navigating)asset_browser_offset=0;
+  wchar_t query[256]{};const int length=GetDlgItemTextW(w,230,query,256);
+  mtb::sim_make::AssetBrowserQuery filter;filter.limit=100;filter.offset=asset_browser_offset;
+  const auto kind_index=SendDlgItemMessageW(w,240,CB_GETCURSEL,0,0);
+  if(kind_index>0&&kind_index<=static_cast<LRESULT>(mtb::sim_make::AssetKind::UserInterface)+1){
+   filter.filter_kind=true;filter.kind=static_cast<mtb::sim_make::AssetKind>(kind_index-1);
+  }
+  const auto sort_index=SendDlgItemMessageW(w,241,CB_GETCURSEL,0,0);
+  if(sort_index>=0&&sort_index<=3)filter.sort=static_cast<mtb::sim_make::AssetSort>(sort_index);
+  if(length){const int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,query,length,nullptr,0,nullptr,nullptr);
+   if(n<=0)return 0;filter.text.resize(n);if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,query,length,filter.text.data(),n,nullptr,nullptr)!=n)return 0;}
+  auto list=GetDlgItem(w,232);SendMessageW(list,LB_RESETCONTENT,0,0);
+  const auto page=hybrid_project_session.search_assets(filter);
+  for(const auto* asset:page.items){
+   const auto& name=asset->logical_name;
+   const int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name.data(),static_cast<int>(name.size()),nullptr,0);
+   std::wstring row=std::to_wstring(asset->id)+L" | ";
+   if(n>0){std::wstring wide(n,L' ');if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name.data(),static_cast<int>(name.size()),wide.data(),n)==n)row+=wide;}
+   else row+=L"(invalid UTF-8 name)";
+   row+=asset->state==mtb::sim_make::AssetState::Imported?L" | Imported":asset->state==mtb::sim_make::AssetState::Pending?L" | Pending":L" | Failed";
+   const auto index=SendMessageW(list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(row.c_str()));
+   if(index>=0)SendMessageW(list,LB_SETITEMDATA,index,static_cast<LPARAM>(asset->id));
+  }
+  const auto summary=page.items.empty()?L"0 assets":std::to_wstring(page.offset+1)+L"-"+std::to_wstring(page.offset+page.items.size())+L" of "+std::to_wstring(page.total)+L" assets";
+  SetDlgItemTextW(w,233,summary.c_str());
+  EnableWindow(GetDlgItem(w,242),page.offset>0);
+  EnableWindow(GetDlgItem(w,243),page.has_more());return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==159&&HIWORD(a)==BN_CLICKED){
+   if(!project_name_control)return 0;
+   wchar_t name[256]{};
+   const int length=GetWindowTextW(project_name_control,name,256);
+   if(length<=0){MessageBoxW(w,L"Enter a project name first.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);return 0;}
+   const int bytes=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,length,nullptr,0,nullptr,nullptr);
+   if(bytes<=0){MessageBoxW(w,L"Project name contains unsupported characters.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);return 0;}
+   std::string utf8_name(static_cast<std::size_t>(bytes),'\0');
+   if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,length,utf8_name.data(),bytes,nullptr,nullptr)!=bytes)return 0;
+   const int selected=static_cast<int>(SendMessageW(sim_make_engine_control,CB_GETCURSEL,0,0));
+   if(selected<0||selected>3)return 0;
+   mtb::sim_make::ProjectSetup setup;
+   setup.project_name=utf8_name;
+   setup.engine=static_cast<mtb::sim_make::EngineId>(selected);
+   setup.physics=selected==3?mtb::stage::PhysicsProvider::None:(preferences.physics==mtb::settings::Physics::PhysX?mtb::stage::PhysicsProvider::PhysX:mtb::stage::PhysicsProvider::MTBX);
+   setup.online_enabled=preferences.online;
+   if(!hybrid_engine.create_project(setup)){
+    MessageBoxW(w,L"Project settings are invalid; the current project remains active.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);
+    return 0;
+   }
+   local_ai.project_changed();
+   sim_make_engines.select(setup.engine);
+   active_project_file.clear();
+   const wchar_t* names[]={L"Fighting / Beat-'em-up",L"Platformer / Metroidvania",L"Survival Horror",L"SIM MAKE"};
+   const std::wstring title=L"MTBStudioX Pro - Hybrid Engine - "+std::wstring(names[selected]);
+   SetWindowTextW(w,title.c_str());
+   if(status_label)SetWindowTextW(status_label,L"Project created successfully.");
+   return 0;
+  }
+
+  if(m==WM_COMMAND&&LOWORD(a)==160&&HIWORD(a)==BN_CLICKED){
+   wchar_t file[32768]=L"Project.mtbx";
+   OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;
+   dialog.lpstrFile=file;dialog.nMaxFile=32768;
+   dialog.lpstrFilter=L"MTB Hybrid Project (*.mtbx)\0*.mtbx\0All files (*.*)\0*.*\0";
+   dialog.lpstrDefExt=L"mtbx";dialog.Flags=OFN_OVERWRITEPROMPT|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST;
+   if(!GetSaveFileNameW(&dialog))return 0;
+   std::filesystem::path target(file);
+   if(!hybrid_engine.save_project_file(target,3)){
+    MessageBoxW(w,L"Project save failed. The previous project file was preserved.",L"Hybrid Engine",MB_OK|MB_ICONERROR);return 0;
+   }
+   active_project_file=target;
+   hybrid_engine.set_project_asset_root(target.parent_path());
+   if(status_label)SetWindowTextW(status_label,L"Project saved. Three rotating backups are maintained.");
+   return 0;
+  }
+  if(m==WM_COMMAND&&LOWORD(a)==162&&HIWORD(a)==BN_CLICKED){
+  if(active_project_file.empty()){
+   MessageBoxW(w,L"Save or load a project first so its autosave location is known.",L"Hybrid Engine",MB_OK|MB_ICONINFORMATION);return 0;
+  }
+  auto recovery=active_project_file;recovery+=L".autosave.mtbx";
+  if(!hybrid_engine.load_project_file(recovery)){
+   MessageBoxW(w,L"No valid recovery checkpoint was found. The current project remains unchanged.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);return 0;
+  }
+  hybrid_engine.set_project_asset_root(recovery.parent_path());
+  local_ai.project_changed();
+  const bool preview_restored=restore_project_image_preview();
+  const auto& setup=hybrid_engine.project().setup();
+  sim_make_engines.select(setup.engine);
+  SendMessageW(sim_make_engine_control,CB_SETCURSEL,static_cast<int>(setup.engine),0);
+  if(project_name_control){
+   const int needed=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,setup.project_name.data(),static_cast<int>(setup.project_name.size()),nullptr,0);
+   if(needed>0){std::wstring wide(static_cast<std::size_t>(needed),L'\0');
+    if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,setup.project_name.data(),static_cast<int>(setup.project_name.size()),wide.data(),needed)==needed)
+     SetWindowTextW(project_name_control,wide.c_str());
+   }
+  }
+  const wchar_t* names[]={L"Fighting / Beat-'em-up",L"Platformer / Metroidvania",L"Survival Horror",L"SIM MAKE"};
+  SetWindowTextW(w,(std::wstring(L"MTBStudioX Pro - Hybrid Engine - ")+names[static_cast<unsigned>(setup.engine)]).c_str());
+  if(status_label)SetWindowTextW(status_label,preview_restored?L"Recovery restored with image preview. Save Project to promote it.":L"Recovery restored. No imported background image was available to preview.");
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==161&&HIWORD(a)==BN_CLICKED){
+   wchar_t file[32768]{};
+   OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;
+   dialog.lpstrFile=file;dialog.nMaxFile=32768;
+   dialog.lpstrFilter=L"MTB Hybrid Project (*.mtbx)\0*.mtbx\0All files (*.*)\0*.*\0";
+   dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;
+   if(!GetOpenFileNameW(&dialog))return 0;
+   std::filesystem::path source(file);
+   if(!hybrid_engine.load_project_file(source)){
+    MessageBoxW(w,L"Project could not be loaded. The current project remains unchanged.",L"Hybrid Engine",MB_OK|MB_ICONERROR);return 0;
+   }
+   active_project_file=source;
+   hybrid_engine.set_project_asset_root(source.parent_path());
+   local_ai.project_changed();
+   const bool preview_restored=restore_project_image_preview();
+   const auto& setup=hybrid_engine.project().setup();
+   sim_make_engines.select(setup.engine);
+   SendMessageW(sim_make_engine_control,CB_SETCURSEL,static_cast<int>(setup.engine),0);
+   if(project_name_control){
+    const int needed=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,setup.project_name.data(),static_cast<int>(setup.project_name.size()),nullptr,0);
+    if(needed>0){std::wstring wide(static_cast<std::size_t>(needed),L'\0');
+     if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,setup.project_name.data(),static_cast<int>(setup.project_name.size()),wide.data(),needed)==needed)
+      SetWindowTextW(project_name_control,wide.c_str());
+    }
+   }
+   const wchar_t* names[]={L"Fighting / Beat-'em-up",L"Platformer / Metroidvania",L"Survival Horror",L"SIM MAKE"};
+   SetWindowTextW(w,(std::wstring(L"MTBStudioX Pro - Hybrid Engine - ")+names[static_cast<unsigned>(setup.engine)]).c_str());
+   if(status_label)SetWindowTextW(status_label,preview_restored?L"Project loaded. Imported image preview restored.":L"Project loaded. No imported background image was available to preview.");
+   return 0;
+  }
+  if(m==WM_COMMAND&&LOWORD(a)==171&&HIWORD(a)==BN_CLICKED){
+  wchar_t file[32768]{};
+  OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=file;dialog.nMaxFile=32768;
+  dialog.lpstrFilter=L"WAV audio\0*.wav\0All files\0*.*\0";dialog.lpstrDefExt=L"wav";dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+  if(!GetOpenFileNameW(&dialog))return 0;
+  const int selected=static_cast<int>(SendMessageW(audio_event_control,CB_GETCURSEL,0,0));
+  if(selected<0||selected>=static_cast<int>(mtb::audio::SoundEvent::Count))return 0;
+  mtb::audio::SpecialistAudioEngine target=mtb::audio::SpecialistAudioEngine::Fighting;
+  if(selected>=6&&selected<=11)target=mtb::audio::SpecialistAudioEngine::Platformer;
+  else if(selected>=12&&selected<=19)target=mtb::audio::SpecialistAudioEngine::SurvivalHorror;
+  else if(selected>=20&&selected<=26)target=mtb::audio::SpecialistAudioEngine::SimMake;
+  else if(selected>=27)target=mtb::audio::SpecialistAudioEngine::Global;
+  std::ifstream input(std::filesystem::path(file),std::ios::binary|std::ios::ate);
+  if(!input){if(status_label)SetWindowTextW(status_label,L"Could not open WAV file.");return 0;}
+  const auto length=input.tellg();
+  if(length<12||length>static_cast<std::streamoff>(128ull*1024ull*1024ull)){if(status_label)SetWindowTextW(status_label,L"WAV file is empty or exceeds the 128 MiB import limit.");return 0;}
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));input.seekg(0);
+  if(!input.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()))){if(status_label)SetWindowTextW(status_label,L"Could not read WAV file.");return 0;}
+  if(active_project_file.empty()){
+   if(status_label)SetWindowTextW(status_label,L"Save the project first so imported WAV files can be stored beside it.");
+   return 0;
+  }
+  std::uint64_t asset_id=1;
+  for(const auto& existing:hybrid_engine.project().assets().records()){
+   if(existing.id>=asset_id){
+    if(existing.id==UINT64_MAX){if(status_label)SetWindowTextW(status_label,L"Audio asset ID space exhausted.");return 0;}
+    asset_id=existing.id+1;
+   }
+  }
+  const auto relative_source=std::string(".assets/audio/")+std::to_string(asset_id)+".wav";
+  const auto logical_name=std::string("Audio Event ")+std::to_string(selected);
+  if(hybrid_engine.import_sound_event(target,static_cast<mtb::audio::SoundEvent>(selected),bytes,
+      active_project_file.parent_path(),relative_source,logical_name,asset_id)){
+   if(status_label)SetWindowTextW(status_label,L"WAV copied into project assets and bound to this sound event. Save the project to keep the assignment.");
+  }else if(status_label)SetWindowTextW(status_label,L"WAV import failed: check event ownership, PCM format, channel count and project asset storage.");
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==141&&HIWORD(a)==CBN_SELCHANGE){
+  const int choice=static_cast<int>(SendMessageW(reinterpret_cast<HWND>(b),CB_GETCURSEL,0,0));
+  if(choice<0||choice>3)return 0;
+  const auto engine=static_cast<mtb::sim_make::EngineId>(choice);
+  if(!hybrid_project_session.open()||!hybrid_engine.select_specialist_engine(engine)){
+   const auto previous=static_cast<int>(sim_make_engines.selected());
+   SendMessageW(sim_make_engine_control,CB_SETCURSEL,previous,0);
+   MessageBoxW(w,L"Engine selection could not be applied to the active project.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);
+   return 0;
+  }
+  if(!sim_make_engines.select(engine))return 0;
+  local_ai.clear_conversation();
+  const wchar_t* names[]={L"Fighting / Beat-'em-up",L"Platformer / Metroidvania",L"Survival Horror",L"SIM MAKE"};
+  const std::wstring title=L"MTBStudioX Pro - Hybrid Engine - "+std::wstring(names[choice]);
+  SetWindowTextW(w,title.c_str());
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==125&&HIWORD(a)==CBN_SELCHANGE){
+  const int choice=static_cast<int>(SendDlgItemMessageW(w,125,CB_GETCURSEL,0,0));
+  if(choice<0||choice>2)return 0;
+  if(character_mode){SendDlgItemMessageW(w,125,CB_SETCURSEL,character_facings==1?0:(character_facings==4?1:2),0);MessageBoxW(w,L"Stop character preview to change the sheet layout.",L"Character directions",MB_OK);return 0;}
+  character_facings=choice==0?1u:(choice==1?4u:8u);selected_character_facing=0;
+  HWND facing_pick=GetDlgItem(w,126);SendMessageW(facing_pick,CB_RESETCONTENT,0,0);
+  for(unsigned i=0;i<character_facings;++i){const auto text=std::to_wstring(i);SendMessageW(facing_pick,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text.c_str()));}
+  SendMessageW(facing_pick,CB_SETCURSEL,0,0);return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==126&&HIWORD(a)==CBN_SELCHANGE){
+  const int choice=static_cast<int>(SendDlgItemMessageW(w,126,CB_GETCURSEL,0,0));
+  if(choice<0||static_cast<unsigned>(choice)>=character_facings)return 0;
+  selected_character_facing=static_cast<unsigned>(choice);character_tick=std::chrono::steady_clock::now();
+  if(character_mode){for(auto& c:preview_characters){c.facing=selected_character_facing;c.binding.atlas=nullptr;c.binding.facing=selected_character_facing;c.playback.stop();c.binding.time_ms=0;if(mtb::sprites::bind_animation_state(c.binding,c.animations,c.controller,c.facing,c.playback)&&!character_playing)c.playback.pause();}}
+  return 0;
+ }
+ if(m==WM_HSCROLL&&reinterpret_cast<HWND>(b)==GetDlgItem(w,124)){
+  if(!character_mode||!preview_atlas.valid())return 0;
+  const int count=static_cast<int>(preview_atlas.frames.size()/character_facings);const auto duration=preview_atlas.frames.front().duration_ms;
+  SCROLLINFO info{sizeof(SCROLLINFO),SIF_ALL};GetScrollInfo(GetDlgItem(w,124),SB_CTL,&info);int index=info.nPos;
+  switch(LOWORD(a)){case SB_LINELEFT:--index;break;case SB_LINERIGHT:++index;break;case SB_PAGELEFT:index-=10;break;case SB_PAGERIGHT:index+=10;break;case SB_LEFT:index=0;break;case SB_RIGHT:index=count-1;break;case SB_THUMBTRACK:case SB_THUMBPOSITION:index=info.nTrackPos;break;default:return 0;}
+  index=(std::max)(0,(std::min)(count-1,index));character_playing=false;
+  for(auto& c:preview_characters){if(!mtb::sprites::bind_animation_state(c.binding,c.animations,c.controller,c.facing,c.playback))continue;c.playback.pause();c.playback.seek(double(index)*duration,double(count)*duration);c.binding.time_ms=std::uint64_t(index)*duration;}
+  SetScrollPos(GetDlgItem(w,124),SB_CTL,index,TRUE);character_tick=std::chrono::steady_clock::now();return 0;
+ }
+ if(m==WM_COMMAND&&(LOWORD(a)==121||LOWORD(a)==122)&&HIWORD(a)==BN_CLICKED){
+  if(!character_mode||!preview_atlas.valid())return 0;
+  character_playing=false;
+  for(auto& c:preview_characters){
+   if(!mtb::sprites::bind_animation_state(c.binding,c.animations,c.controller,c.facing,c.playback))continue;
+   const auto count=preview_atlas.frames.size()/character_facings;const auto duration=preview_atlas.frames.front().duration_ms;
+   auto frame=preview_atlas.frame_for(c.facing,c.binding.time_ms);auto index=frame<preview_atlas.frames.size()?frame%count:0;
+   if(LOWORD(a)==121)index=index?index-1:(character_loop?count-1:0);
+   else index=index+1<count?index+1:(character_loop?0:count-1);
+   c.playback.pause();c.playback.seek(double(index)*duration,double(count)*duration);c.binding.time_ms=std::uint64_t(index)*duration;
+  }
+  character_tick=std::chrono::steady_clock::now();return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==120&&HIWORD(a)==BN_CLICKED){
+  character_loop=IsDlgButtonChecked(w,120)==BST_CHECKED;
+  for(auto& c:preview_characters)c.playback.set_loop(character_loop);
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==119&&HIWORD(a)==CBN_SELCHANGE){
+  const auto i=SendDlgItemMessageW(w,119,CB_GETCURSEL,0,0);const double speeds[]={0.25,0.5,1.0,2.0,4.0};
+  if(i>=0&&i<5){clock_trial.pause();character_speed=speeds[i];for(auto& c:preview_characters)c.playback.set_speed(character_speed);character_tick=std::chrono::steady_clock::now();}return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)>=116&&LOWORD(a)<=118&&HIWORD(a)==BN_CLICKED){
+  if(!character_mode)return 0;
+  character_playing=LOWORD(a)==116;character_tick=std::chrono::steady_clock::now();
+  for(auto& c:preview_characters){if(LOWORD(a)==116)c.playback.play();else if(LOWORD(a)==117)c.playback.pause();else {c.playback.stop();c.binding.time_ms=0;}}
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==112&&HIWORD(a)==BN_CLICKED){
+  character_mode=false;
+  if(IsDlgButtonChecked(w,112)==BST_CHECKED){
+   if(!frame_ok||!viewport.frame_ready()||resizing||imported_image.pixels.empty()){CheckDlgButton(w,112,BST_UNCHECKED);return 0;}
+   reset_character_after_fence();
+   BOOL c_ok=FALSE,r_ok=FALSE,t_ok=FALSE;
+   const UINT columns=GetDlgItemInt(w,113,&c_ok,FALSE),rows=GetDlgItemInt(w,114,&r_ok,FALSE),duration=GetDlgItemInt(w,115,&t_ok,FALSE);
+   if(!c_ok||!r_ok||!t_ok||!mtb::sprites::directional_grid_atlas(imported_image.width,imported_image.height,columns,rows,duration,character_facings,preview_atlas)){CheckDlgButton(w,112,BST_UNCHECKED);MessageBoxW(w,L"Enter a valid sprite grid and frame duration. Image dimensions must divide evenly.",L"Character preview",MB_OK);return 0;}
+   character_scene={};preview_characters.clear();
+   mtb::sprites::AnimationSet set{&preview_atlas,&preview_atlas,&preview_atlas,&preview_atlas};
+   preview_characters.push_back({{1,nullptr,selected_character_facing,0},set});preview_characters.back().facing=selected_character_facing;preview_characters.back().playback.set_speed(character_speed);preview_characters.back().playback.set_loop(character_loop);character_playing=true;character_tick=std::chrono::steady_clock::now();
+   if(character_scene.add({1,{20,20,200.0*preview_atlas.frames[0].width/(std::max)(preview_atlas.frames[0].width,preview_atlas.frames[0].height),200.0*preview_atlas.frames[0].height/(std::max)(preview_atlas.frames[0].width,preview_atlas.frames[0].height)},0.5})&&character_preview.start(dx12,78)&&add_preview_texture(1,imported_image)){character_mode=true;fighter_clips_ready[0]=fighter_clips[0].configure(preview_atlas,fighter_config[0]);fighter_clips_ready[1]=fighter_clips[1].configure(preview_atlas,fighter_config[1]);fighting_animations.clear();}
+   else {CheckDlgButton(w,112,BST_UNCHECKED);if(!viewport.frame_ready())frame_ok=false;}
+  }
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==111&&HIWORD(a)==BN_CLICKED){
+ if(resizing){MessageBoxW(w,L"Wait for image processing to finish.",L"Renderer recovery",MB_OK);return 0;}
+ if(renderer_restart_pending)return 0;
+ if(dx12.active()){
+  if(!frame_ok&&viewport.recover_completed(dx12)){
+   // An upload may have completed after its caller rejected the texture.
+   // Discard those bindings before letting a new preview use the viewport.
+   character_mode=false;
+   CheckDlgButton(w,112,BST_UNCHECKED);
+   reset_character_after_fence();
+  }
+  // Never reset a viewport with an outstanding or uncertain submission.
+  if(!frame_ok&&viewport.frame_ready()){
+   viewport.invalidate();
+   if(!character_mode){gpu_preview.reset();held_images=0;}
+   history.reset();cpu_monitor.reset();frames=0;fps=0;
+   sample_start=character_tick=std::chrono::steady_clock::now();
+   frame_ok=SetTimer(w,1,16,nullptr)!=0;
+   refresh_status();
+   if(!frame_ok)MessageBoxW(w,L"Could not restart preview timer.",L"Renderer recovery",MB_OK|MB_ICONWARNING);
+   return 0;
+  }
+  MessageBoxW(w,frame_ok?L"Preview is already running.":
+              viewport.completion_pending()?L"Waiting for the graphics queue. Retry after it finishes.":
+              L"The viewport could not confirm completion. Restart the application.",
+              L"Renderer recovery",MB_OK);return 0;
+ }
+ viewport.cancel_tick();KillTimer(w,1);frame_ok=false;
+ // A worker holds its own reference to the device. Cancel and let the
+ // existing AI polling timer collect its result without blocking the UI.
+ local_ai.detach_gpu(dx12.device()!=nullptr);
+ if(local_ai.study_in_flight()){
+  renderer_restart_pending=true;
+  EnableWindow(GetDlgItem(w,111),FALSE);
+  EnableWindow(controls[0],FALSE);
+  SetWindowTextW(status_label,L"Waiting for GPU tests to stop before restarting the renderer.");
+  return 0;
+ }
+ character_mode=false;CheckDlgButton(w,112,BST_UNCHECKED);reset_character_after_fence();gpu_preview.reset();held_images=0;viewport.stop(dx12);resize_pipeline.stop();
+ if(verify_warp)dx12.stop();
+ const auto activation=verify_warp?(dx12.start_warp()?mtb::Activation::Active:mtb::Activation::Failed):
+                                   hybrid_engine.restart_graphics();
+ if(activation!=mtb::Activation::Active&&activation!=mtb::Activation::AlreadyActive){
+  refresh_status();MessageBoxW(w,L"Selected graphics API could not be activated.",L"Renderer recovery",MB_OK|MB_ICONWARNING);return 0;
+ }
+ if(dx12.active()){
+  start_resize_pipeline();
+  if(viewport_window&&viewport.start(dx12,viewport_window,580,240,request_pacing()))frame_ok=viewport.clear_frame(dx12,monitoring);
+ }
+ history.reset();cpu_monitor.reset();frames=0;fps=0;sample_start=std::chrono::steady_clock::now();
+ if(frame_ok)frame_ok=SetTimer(w,1,16,nullptr)!=0;
+ refresh_status();if(graph_window)InvalidateRect(graph_window,nullptr,FALSE);
+ MessageBoxW(w,frame_ok?L"Preview restored. Use Local AI > Retest to check paused GPU features.":L"Preview unavailable. Check renderer selection or restart the application.",L"Renderer recovery",MB_OK);
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==110&&HIWORD(a)==BN_CLICKED){
+ mtb::lsr::GraphicsDiagnostics d;
+ if(dx12.active()){
+  d.api=mtb::lsr::GraphicsApi::DirectX12;
+  D3D12_FEATURE_DATA_D3D12_OPTIONS5 features{};
+  if(SUCCEEDED(dx12.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,&features,sizeof(features))))
+   d.ray_tracing=features.RaytracingTier==D3D12_RAYTRACING_TIER_NOT_SUPPORTED?mtb::lsr::RayTraceSupport::Unsupported:mtb::lsr::RayTraceSupport::Supported;
+ }
+ std::wstring msg=d.api==mtb::lsr::GraphicsApi::DirectX12?L"Active renderer: DirectX 12":L"No supported active renderer";
+ msg+=d.ray_tracing==mtb::lsr::RayTraceSupport::Supported?L"\nDXR supported":d.ray_tracing==mtb::lsr::RayTraceSupport::Unsupported?L"\nDXR unsupported":L"\nRay tracing capability unknown";
+ const char* status=mtb::lsr::ray_history_status_text(d);
+ msg+=L"\n";while(*status)msg+=static_cast<wchar_t>(*status++);
+ msg+=L"\nExternal capture is not connected in this build.";
+ MessageBoxW(w,msg.c_str(),L"MTB LSR ray tracing status",MB_OK|MB_ICONINFORMATION);return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==108&&HIWORD(a)==BN_CLICKED){
+ if(resized_image.pixels.empty()){MessageBoxW(w,L"Resize an image first.",L"Export PNG",MB_OK);return 0;}
+ wchar_t path[32768]=L"MTB-LSR.png";
+ OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=path;dialog.nMaxFile=32768;dialog.lpstrFilter=L"PNG image\0*.png\0";dialog.lpstrDefExt=L"png";dialog.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+ if(!GetSaveFileNameW(&dialog))return 0;
+ bool ok=false;
+ HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(SUCCEEDED(hr)){
+ try{
+ auto target=std::filesystem::path(path);
+ wchar_t tmp[MAX_PATH]{};
+ if(GetTempFileNameW(target.parent_path().c_str(),L"MTB",0,tmp)){
+ {Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+ if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))ok=mtb::save_png(factory.Get(),tmp,resized_image);}
+ if(ok)ok=MoveFileExW(tmp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;
+ if(!ok)DeleteFileW(tmp);
+ }
+ }catch(...){ok=false;}
+ CoUninitialize();
+ }
+ MessageBoxW(w,ok?L"PNG exported.":L"Export failed.",L"Export PNG",MB_OK|(ok?MB_ICONINFORMATION:MB_ICONERROR));return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==106&&HIWORD(a)==CBN_SELCHANGE){
+ auto i=SendMessageW(resolution_control,CB_GETCURSEL,0,0);
+ EnableWindow(width_control,i==7);EnableWindow(height_control,i==7);
+ if(i>=0&&i<7){SetWindowTextW(width_control,std::to_wstring(sizes[i][0]).c_str());SetWindowTextW(height_control,std::to_wstring(sizes[i][1]).c_str());}
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==109&&HIWORD(a)==BN_CLICKED){if(resizing){discard_resize=true;EnableWindow(GetDlgItem(w,109),FALSE);SetWindowTextW(GetDlgItem(w,107),L"Discarding result...");}return 0;}
+ if(m==WM_COMMAND&&LOWORD(a)==107&&HIWORD(a)==BN_CLICKED){
+ if(imported_image.pixels.empty()){MessageBoxW(w,L"Import an image first.",L"MTB LSR",MB_OK);return 0;}
+ wchar_t atext[32]{},btext[32]{};GetWindowTextW(width_control,atext,32);GetWindowTextW(height_control,btext,32);
+ wchar_t *ae=nullptr,*be=nullptr;auto dw=wcstoul(atext,&ae,10),dh=wcstoul(btext,&be,10);
+ if(!*atext||!*btext||*ae||*be||!dw||!dh||dw>16384||dh>16384){MessageBoxW(w,L"Dimensions must be 1 to 16384.",L"MTB LSR",MB_OK);return 0;}
+ using namespace mtb::settings;
+ auto models=mtb::upscale::dx12_catalogue(dx12,resize_pipeline);
+ mtb::upscale::Request req;req.id="mtb-lsr-native";req.scale=1;
+ auto sel=select_upscaler(models,req,preferences.compute,preferences.compute==Compute::Automatic);
+ Compute actual=Compute::Automatic;
+ if(resizing)return 0;
+ MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+ if(!GlobalMemoryStatusEx(&memory)||!mtb::image_budget(imported_image.width,imported_image.height,dw,dh,memory.ullAvailPhys)){
+ local_ai.observe_failure(mtb::ai::v2::automatic::Failure::Budget);
+ MessageBoxW(w,L"Insufficient available memory for this resolution. Choose a smaller output.",L"MTB LSR",MB_OK|MB_ICONWARNING);return 0;
+ }
+ discard_resize=false;
+ const bool fallback=preferences.compute==Compute::Automatic;
+ if(!SetTimer(w,2,50,nullptr))return 0;
+ viewport.cancel_tick();KillTimer(w,1);
+ resizing=resize_job.start([sel,fallback,dw,dh,plan=local_ai.render_plan(),filters=local_ai.gpu_filters()]{
+ const auto started=std::chrono::steady_clock::now();
+ ResizeResult result;result.image.width=dw;result.image.height=dh;
+ result.filters=filters;
+ result.shape={imported_image.width,imported_image.height,dw,dh};
+ result.ok=mtb::upscale::execute_dx12_provider(dx12,resize_pipeline,sel,fallback,imported_image.pixels,imported_image.width,imported_image.height,dw,dh,result.image.pixels,result.actual,plan,&result.filtered,filters,&result.shader,&result.incident);
+ result.elapsed_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+ return result;
+ });
+ if(!resizing){KillTimer(w,2);if(frame_ok)SetTimer(w,1,16,nullptr);return 0;}
+ for(int id:resize_controls)EnableWindow(GetDlgItem(w,id),FALSE);
+ EnableWindow(GetDlgItem(w,109),TRUE);
+ SetWindowTextW(GetDlgItem(w,107),L"Processing...");
+ return 0;
+ }
+ if(m==WM_COMMAND&&(LOWORD(a)==198||LOWORD(a)==199)&&HIWORD(a)==BN_CLICKED){
+ const bool zip=LOWORD(a)==199;
+ wchar_t file[32768]=L"Stage.mtbStage";OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=file;dialog.nMaxFile=32768;dialog.lpstrDefExt=L"mtbStage";dialog.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST;if(!GetSaveFileNameW(&dialog))return 0;
+ auto source=stage_config;source.camera_x=stage_camera.x;source.camera_y=stage_camera.y;source.zoom=stage_zoom;
+ auto directory=std::filesystem::path(file);directory+=L".package";mtb::stage::StageConfig packaged;
+ if(mtb::stage::package_assets(source,directory,packaged)){
+ bool saved=false;try{saved=mtb::config_utf8::write(directory/std::filesystem::path(file).filename(),mtb::stage::save_config,packaged);}catch(...){}
+ if(saved&&!zip){MessageBoxW(w,directory.c_str(),L"Portable stage exported",MB_OK);return 0;}
+ if(saved&&zip){auto dest=std::filesystem::path(file);dest.replace_extension(L".zip");auto tmp=dest;tmp+=L".tmp";bool ok=false;try{if(!std::filesystem::exists(dest)&&!std::filesystem::exists(tmp)){std::ofstream archive(tmp,std::ios::binary);ok=mtb::stage::write_stage_zip(directory,archive);archive.close();ok=ok&&bool(archive)&&MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_WRITE_THROUGH);if(!ok){std::error_code ec;std::filesystem::remove(tmp,ec);}}}catch(...){}if(ok){std::error_code ec;std::filesystem::remove_all(directory,ec);MessageBoxW(w,dest.c_str(),L"Stage ZIP exported",MB_OK);return 0;}}
+ std::error_code ec;std::filesystem::remove_all(directory,ec);
+ }
+ MessageBoxW(w,L"Export failed or package already exists.",L"Stage export",MB_OK|MB_ICONWARNING);return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==196&&HIWORD(a)==BN_CLICKED){
+ stage_config.camera_x=stage_camera.x;stage_config.camera_y=stage_camera.y;stage_config.zoom=stage_zoom;
+ wchar_t stage_file[32768]=L"stage.mtbStage";OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=stage_file;dialog.nMaxFile=32768;dialog.lpstrFilter=L"MTB Stage\0*.mtbStage\0All files\0*.*\0";dialog.lpstrDefExt=L"mtbStage";dialog.Flags=OFN_OVERWRITEPROMPT|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST;if(!GetSaveFileNameW(&dialog))return 0;
+
+ try{auto p=config_path();if(!p.empty()){std::filesystem::create_directories(p.parent_path());auto dest=std::filesystem::path(stage_file);auto tmp=dest;tmp+=L".tmp";auto backup=dest;backup+=L".bak";auto portable=stage_config;
+ for(auto& layer:portable.layers)if(!layer.path.empty()){auto asset=std::filesystem::path(layer.path);if(asset.is_absolute()){auto relative=asset.lexically_relative(dest.parent_path());if(!relative.empty()&&*relative.begin()!=L"..")layer.path=relative.wstring();}}
+ if(mtb::config_utf8::write(tmp,mtb::stage::save_config,portable)){if(std::filesystem::exists(dest)&&!CopyFileW(dest.c_str(),backup.c_str(),FALSE))throw std::runtime_error("stage backup failed");if(MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return 0;}}}catch(...){}
+ MessageBoxW(w,L"Stage save failed.",L"Stage",MB_OK|MB_ICONWARNING);return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==197&&HIWORD(a)==BN_CLICKED){
+ if(!character_mode||!frame_ok||stage_layers){MessageBoxW(w,L"Start an empty character preview before loading a stage.",L"Stage",MB_OK);return 0;}
+ wchar_t stage_file[32768]{};OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=stage_file;dialog.nMaxFile=32768;dialog.lpstrFilter=L"MTB Stage\0*.mtbStage\0All files\0*.*\0";dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;if(!GetOpenFileNameW(&dialog))return 0;
+ mtb::stage::StageConfig next;bool loaded=false;
+ try{auto p=config_path();if(!p.empty()){loaded=mtb::config_utf8::read(std::filesystem::path(stage_file),mtb::stage::load_config,next);}}catch(...){}
+ if(!loaded&&MessageBoxW(w,L"Stage load failed. Try the previous backup?",L"Stage recovery",MB_YESNO|MB_ICONWARNING)==IDYES){
+ try{auto backup=std::filesystem::path(stage_file);backup+=L".bak";loaded=mtb::config_utf8::read(backup,mtb::stage::load_config,next);}catch(...){}
+ }
+ if(!loaded){MessageBoxW(w,L"Stage configuration could not be loaded.",L"Stage",MB_OK|MB_ICONWARNING);return 0;}
+ for(auto& layer:next.layers)if(!layer.path.empty()){auto asset=std::filesystem::path(layer.path);if(asset.is_relative())layer.path=(std::filesystem::path(stage_file).parent_path()/asset).lexically_normal().wstring();}
+ unsigned failures=0;
+ for(unsigned slot=0;slot<64;++slot){const auto& entry=next.layers[slot];if(entry.path.empty())continue;
+ mtb::RgbaImage image;bool ok=false;HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(SUCCEEDED(hr)){{Microsoft::WRL::ComPtr<IWICImagingFactory> factory;if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))ok=mtb::load_image(factory.Get(),entry.path.c_str(),image);}CoUninitialize();}
+ auto id=15+slot;if(ok&&add_preview_texture(id,image)&&stage_background.add({{id,entry.depth,entry.x,entry.y,entry.visible},id,image.width,image.height})){stage_slots[slot]=true;++stage_layers;stage_config.layers[slot]=entry;}else ++failures;
+ }
+ stage_camera={next.camera_x,next.camera_y};stage_zoom=next.zoom;
+ if(failures)MessageBoxW(w,L"Some stage assets could not be restored.",L"Stage",MB_OK|MB_ICONWARNING);return 0;
+ }
+ if(m==WM_COMMAND&&(LOWORD(a)==194||LOWORD(a)==195)&&HIWORD(a)==BN_CLICKED){
+ BOOL valid=FALSE;unsigned layer=GetDlgItemInt(w,189,&valid,FALSE);if(!valid||!layer||layer>64||!stage_slots[layer-1])return 0;
+ bool ok=false;if(LOWORD(a)==195){if(character_preview.remove_texture(viewport,dx12,14+layer)){ok=stage_background.remove(14+layer);if(ok){stage_slots[layer-1]=false;stage_config.layers[layer-1]={};--stage_layers;}}}
+ else{BOOL d=FALSE,x=FALSE,y=FALSE;unsigned depth=GetDlgItemInt(w,190,&d,FALSE);int px=static_cast<int>(GetDlgItemInt(w,191,&x,TRUE)),py=static_cast<int>(GetDlgItemInt(w,192,&y,TRUE));if(d&&x&&y&&depth<=100){bool visible=IsDlgButtonChecked(w,193)==BST_CHECKED;ok=stage_background.edit(14+layer,depth/100.0,px,py,visible);if(ok){auto& l=stage_config.layers[layer-1];l.depth=depth/100.0;l.x=px;l.y=py;l.visible=visible;}}}
+ if(!ok)MessageBoxW(w,L"Invalid or removed stage layer.",L"Stage",MB_OK|MB_ICONWARNING);return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)>=182&&LOWORD(a)<=188&&HIWORD(a)==BN_CLICKED){
+ switch(LOWORD(a)){case 182:stage_camera.x-=32;break;case 183:stage_camera.x+=32;break;case 184:stage_camera.y-=32;break;case 185:stage_camera.y+=32;break;case 186:stage_zoom=(std::min)(8.0,stage_zoom*1.25);break;case 187:stage_zoom=(std::max)(0.1,stage_zoom/1.25);break;case 188:stage_camera={};stage_zoom=1;break;}return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==180&&HIWORD(a)==BN_CLICKED){
+ if(!character_mode||!frame_ok||stage_layers>=64)return 0;
+ BOOL valid_depth=FALSE;unsigned depth=GetDlgItemInt(w,181,&valid_depth,FALSE);if(!valid_depth||depth>100)return 0;
+ wchar_t file[32768]{};OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=file;dialog.nMaxFile=32768;dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;if(!GetOpenFileNameW(&dialog))return 0;
+ mtb::RgbaImage image;bool ok=false;HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(SUCCEEDED(hr)){{Microsoft::WRL::ComPtr<IWICImagingFactory> factory;if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))ok=mtb::load_image(factory.Get(),file,image);}CoUninitialize();}
+ unsigned slot=0;while(slot<64&&stage_slots[slot])++slot;if(slot==64)return 0;auto id=15+slot;
+ const bool texture_added=ok&&add_preview_texture(id,image);
+ const bool layer_added=texture_added&&stage_background.add({{id,depth/100.0,0,0,true},id,image.width,image.height});
+ if(layer_added){stage_slots[slot]=true;stage_config.layers[slot]={file,depth/100.0,0,0,true};++stage_layers;}
+ else{if(texture_added)character_preview.remove_texture(viewport,dx12,id);MessageBoxW(w,L"Stage layer import failed; the preview texture was rolled back.",L"Stage",MB_OK|MB_ICONWARNING);}
+ return 0;
+ }
+ if(m==WM_COMMAND&&(LOWORD(a)==178||LOWORD(a)==179)&&HIWORD(a)==BN_CLICKED){
+ unsigned team=LOWORD(a)-178;auto slot=SendDlgItemMessageW(w,146+team,CB_GETCURSEL,0,0);if(slot<0||slot>=6)return 0;
+ wchar_t file[32768]{};OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=file;dialog.nMaxFile=32768;dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;
+ if(!GetOpenFileNameW(&dialog))return 0;
+ auto next=roster_config;next[team][slot].path=file;
+ try{auto p=config_path();if(!p.empty()){std::filesystem::create_directories(p.parent_path());auto dest=p.parent_path()/L"fighter_roster.cfg";auto tmp=dest;tmp+=L".tmp";if(mtb::config_utf8::write(tmp,mtb::fighting::save_roster,next)&&MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){roster_config=std::move(next);return 0;}}}catch(...){}
+ MessageBoxW(w,L"Roster assignment could not be saved.",L"Roster",MB_OK|MB_ICONERROR);return 0;
+ }
+ if(m==WM_COMMAND&&(LOWORD(a)==176||LOWORD(a)==177)&&HIWORD(a)==BN_CLICKED){
+ unsigned team=LOWORD(a)-176;if(!character_mode)return 0;
+ std::array<mtb::fighting::AnimationRange,4> ranges{};
+ for(unsigned i=0;i<4;++i){BOOL a_ok=FALSE,b_ok=FALSE;ranges[i].first=GetDlgItemInt(w,clip_field_base+team*8+i*2,&a_ok,FALSE);ranges[i].count=GetDlgItemInt(w,clip_field_base+1+team*8+i*2,&b_ok,FALSE);if(!a_ok||!b_ok)return 0;}
+ const auto& source=team==1&&opponent_loaded?opponent_atlas:preview_atlas;
+ if(fighter_clips[team].configure(source,ranges)){fighter_clips_ready[team]=true;fighter_config[team]=ranges;fighting_animations.clear();
+ try{auto p=config_path();if(!p.empty()){std::filesystem::create_directories(p.parent_path());auto dest=p.parent_path()/L"fighter_animation.cfg";auto tmp=dest;tmp+=L".tmp";std::ofstream out(tmp);bool ok=mtb::fighting::save_animation_config(out,fighter_config);out.close();if(!ok||!out||!MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))MessageBoxW(w,L"Animation settings could not be saved.",L"Animation clips",MB_OK|MB_ICONWARNING);}}catch(...){MessageBoxW(w,L"Animation settings could not be saved.",L"Animation clips",MB_OK|MB_ICONWARNING);}
+}
+ else MessageBoxW(w,L"Invalid animation range.",L"Animation clips",MB_OK|MB_ICONERROR);
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==152&&HIWORD(a)==BN_CLICKED){
+ if(!character_mode||!frame_ok||opponent_loaded){MessageBoxW(w,L"Enable character preview first; restart preview to replace P2.",L"P2 sprite",MB_OK);return 0;}
+ wchar_t file[32768]{};OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=file;dialog.nMaxFile=32768;dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;
+ if(!GetOpenFileNameW(&dialog))return 0;
+ HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(hr))return 0;
+ mtb::RgbaImage image;bool ok=false;
+ {Microsoft::WRL::ComPtr<IWICImagingFactory> factory;if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))ok=mtb::load_image(factory.Get(),file,image);}
+ CoUninitialize();
+ if(ok){mtb::sprites::Atlas atlas;BOOL c_ok=FALSE,r_ok=FALSE,d_ok=FALSE;auto cols=GetDlgItemInt(w,153,&c_ok,FALSE),rows=GetDlgItemInt(w,154,&r_ok,FALSE),duration=GetDlgItemInt(w,155,&d_ok,FALSE);if(c_ok&&r_ok&&d_ok&&mtb::sprites::grid_atlas(image.width,image.height,cols,rows,duration,atlas)&&add_preview_texture(2,image)){opponent_atlas=std::move(atlas);opponent_loaded=true;fighter_clips_ready[1]=fighter_clips[1].configure(opponent_atlas,fighter_config[1]);fighting_animations.clear();}else ok=false;}
+ if(!ok)MessageBoxW(w,L"P2 texture import failed.",L"P2 sprite",MB_OK|MB_ICONERROR);return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==105&&HIWORD(a)==BN_CLICKED){
+ wchar_t path[32768]{};
+ OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=w;dialog.lpstrFile=path;dialog.nMaxFile=32768;dialog.lpstrFilter=L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.gif\0All files\0*.*\0";dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+ if(!GetOpenFileNameW(&dialog))return 0;
+ HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(FAILED(hr)){MessageBoxW(w,L"COM initialization failed",L"Import image",MB_OK|MB_ICONERROR);return 0;}
+ bool ok=false;
+ {Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+ if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))ok=mtb::load_image(factory.Get(),path,imported_image);}
+ CoUninitialize();
+ if(ok){character_mode=false;CheckDlgButton(w,112,BST_UNCHECKED);if(frame_ok&&viewport.frame_ready()){reset_character_after_fence();gpu_preview.reset();held_images=0;}resized_image={};processed_thumb={};make_thumb(imported_image,original_thumb);InvalidateRect(image_preview,nullptr,TRUE);}
+ auto msg=ok?L"Imported "+std::to_wstring(imported_image.width)+L" x "+std::to_wstring(imported_image.height):std::wstring(L"Image import failed; previous image preserved.");
+ MessageBoxW(w,msg.c_str(),L"Import image",MB_OK|(ok?MB_ICONINFORMATION:MB_ICONERROR));return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==104&&HIWORD(a)==BN_CLICKED){
+ using namespace mtb::settings;
+ auto models=mtb::upscale::dx12_catalogue(dx12,resize_pipeline);
+ mtb::upscale::Request request;request.id="mtb-lsr-native";request.scale=2;
+ auto selection=select_upscaler(models,request,preferences.compute,preferences.compute==Compute::Automatic);
+ std::vector<std::uint8_t> src{0,10,20,255,200,100,50,255,40,60,80,128,255,0,100,0},out;
+ Compute actual=Compute::Automatic;
+ auto start=std::chrono::steady_clock::now();
+ bool ok=mtb::upscale::execute_dx12_provider(dx12,resize_pipeline,selection,preferences.compute==Compute::Automatic,src,2,2,4,4,out,actual);
+ auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+ std::wstring result=ok?(actual==Compute::GPU?L"GPU resize succeeded":L"CPU resize succeeded"):L"Selected provider unavailable or execution failed";
+ if(ok)result+=L" | elapsed ms: "+std::to_wstring(ms);
+ MessageBoxW(w,result.c_str(),L"MTB LSR diagnostic",MB_OK|(ok?MB_ICONINFORMATION:MB_ICONWARNING));return 0;
+ }
+ if(m==WM_TIMER&&a==2){
+ std::optional<ResizeResult> result;
+ if(!resize_job.poll(result))return 0;
+ KillTimer(w,2);resizing=false;
+ for(int id:resize_controls)EnableWindow(GetDlgItem(w,id),TRUE);
+ SetWindowTextW(GetDlgItem(w,107),L"Resize image");
+ EnableWindow(GetDlgItem(w,109),FALSE);
+ if(!discard_resize&&result&&result->ok){resized_image=std::move(result->image);make_thumb(resized_image,processed_thumb);InvalidateRect(image_preview,nullptr,TRUE);}
+ if(frame_ok){frames=0;sample_start=std::chrono::steady_clock::now();SetTimer(w,1,16,nullptr);}
+ if(result&&result->incident){
+  if(result->filters&&result->incident.transient())result->filters->update_memory(dx12,true);
+  local_ai.observe_gpu_fault(result->incident);
+ }
+ else if(!discard_resize&&(!result||!result->ok))local_ai.observe_failure(mtb::ai::v2::automatic::Failure::Resize);
+ else if(!discard_resize&&result&&result->ok&&result->shader!=mtb::gpu_lab::Method::Original&&
+         result->filters&&!result->filters->conserving())
+  local_ai.observe_gpu_job(result->filters,result->shader,result->shape,result->elapsed_ms);
+ if(result&&!discard_resize&&preferences.monitoring)record_resize(result->image.width,result->image.height,result->actual,result->elapsed_ms,result->ok);
+ std::wstring report=discard_resize?L"Processing result discarded.":L"Resize failed.";
+ if(!discard_resize&&result&&!result->ok&&result->incident.transient())
+  report=L"GPU resize failed. Free memory or choose a smaller output.";
+ if(!discard_resize&&result&&result->ok){
+ report=result->filtered ?
+  (resized_image.width>imported_image.width ? L"CPU resize completed. Verified AlphaLinear." : L"CPU resize completed. Verified Coverage.") :
+  result->actual==mtb::settings::Compute::GPU?L"GPU resize completed.":L"CPU resize completed.";
+ if(result->shader!=mtb::gpu_lab::Method::Original){
+  const std::string name=mtb::gpu_lab::name(result->shader);
+  report=L"GPU resize completed. Verified "+std::wstring(name.begin(),name.end())+L".";
+  if(verify_warp)report+=L" WARP software.";
+ }
+ if(result->incident.kind==mtb::gpu_lab::Fault::Reuse)report+=L"\nBuffer reuse failed. Retried with fresh resources.";
+ else if(result->incident)report+=result->incident.transient()?
+  L"\nGPU memory pressure. Fallback used.":L"\nDX12 fault. Fallback used. Check Local AI results.";
+ report+=L"\nElapsed milliseconds: "+std::to_wstring(result->elapsed_ms);
+ if(preferences.monitoring&&processing_stats.add(result->actual,resized_image.width,resized_image.height,result->elapsed_ms)){
+ const auto& stats=processing_stats.providers[static_cast<unsigned>(result->actual)];
+ report+=L"\nSession provider average MP/s: "+std::to_wstring(stats.throughput());
+ report+=L"\nSession provider jobs: "+std::to_wstring(stats.count);
+ }
+ if(result->elapsed_ms>0)report+=L"\nOutput megapixels/second: "+std::to_wstring(double(resized_image.width)*resized_image.height/(1000.0*result->elapsed_ms));
+ }
+ MessageBoxW(w,report.c_str(),L"MTB LSR",MB_OK);
+ return 0;
+ }
+ if(m==WM_CLOSE&&resizing){MessageBoxW(w,L"Please wait for processing to finish.",L"MTB LSR",MB_OK);return 0;}
+ if(m==WM_DRAWITEM&&(a==150||a==151)){
+ auto* d=reinterpret_cast<DRAWITEMSTRUCT*>(b);if(!d)return FALSE;
+ auto h=fighting_preview_active?fighting_preview.roster().active_health(unsigned(a-149)):nullptr;
+ RECT area=d->rcItem;FillRect(d->hDC,&area,GetSysColorBrush(COLOR_3DSHADOW));
+ RECT fill=area;fill.right=fill.left+LONG((area.right-area.left)*std::min(h?h->hp:0u,1000u)/1000u);
+ HBRUSH brush=CreateSolidBrush(RGB(40,160,80));if(brush){FillRect(d->hDC,&fill,brush);DeleteObject(brush);}return TRUE;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)>=148&&LOWORD(a)<=149&&HIWORD(a)==BN_CLICKED){
+ unsigned team=LOWORD(a)-147;auto slot=SendDlgItemMessageW(w,145+team,CB_GETCURSEL,0,0);
+ if(fighting_preview_active&&slot>=0&&fighting_preview.select_next(team,unsigned(slot)))SetDlgItemTextW(w,143,L"Replacement selected");
+ else SetDlgItemTextW(w,143,L"Replacement unavailable");
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==142&&HIWORD(a)==BN_CLICKED){
+ fighting_preview_active=IsDlgButtonChecked(w,142)==BST_CHECKED;
+ if(fighting_preview_active){fighting_preview={};auto format=SendDlgItemMessageW(w,144,CB_GETCURSEL,0,0);fighting_preview.reset(format==2?mtb::fighting::TeamSize::Six:format==1?mtb::fighting::TeamSize::Trio:mtb::fighting::TeamSize::Solo,1000,IsDlgButtonChecked(w,145)==BST_CHECKED);fighting_animations.clear();fighting_preview_frame=0;fighting_accumulator=0;fighting_clock=std::chrono::steady_clock::now();fighting_positions={{{100,0,40,100},{500,0,40,100}}};for(unsigned team=1;team<=2;++team){mtb::fighting::InputCommand c;c.steps.push_back({0x1000,0,1,0,false});fighting_preview.add_command(team,{1,1,c});fighting_preview.add_move(team,{1,20,3,8});}}
+ for(int id=150;id<=151;++id)InvalidateRect(GetDlgItem(w,id),nullptr,FALSE);
+ EnableWindow(GetDlgItem(w,144),!fighting_preview_active);EnableWindow(GetDlgItem(w,145),!fighting_preview_active);
+ SetDlgItemTextW(w,143,fighting_preview_active?L"Fighting test ready":L"Fighting preview inactive");return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==135&&HIWORD(a)==CBN_SELCHANGE){refresh_calibration(w);return 0;}
+ if(m==WM_COMMAND&&LOWORD(a)==140&&HIWORD(a)==BN_CLICKED){
+ auto p=SendDlgItemMessageW(w,132,CB_GETCURSEL,0,0);auto axis=SendDlgItemMessageW(w,135,CB_GETCURSEL,0,0);
+ BOOL dz_ok=FALSE,tr_ok=FALSE;auto dz=GetDlgItemInt(w,136,&dz_ok,FALSE);auto tr=GetDlgItemInt(w,138,&tr_ok,FALSE);
+ if(p>=0&&p<4&&axis>=0&&axis<4&&dz_ok&&tr_ok&&dz<100&&tr<=100){
+ auto& c=custom_calibration[p][axis];c.deadzone=double(dz)/100;c.inverted=IsDlgButtonChecked(w,137)==BST_CHECKED;
+ controller_profiles[p].axes=custom_calibration[p];controller_profiles[p].mapping.trigger_threshold=double(tr)/100;controller_profiles[p].mapping.invert_y=IsDlgButtonChecked(w,139)==BST_CHECKED;
+ }else MessageBoxW(w,L"Deadzone must be 0-99 and trigger threshold 0-100.",L"Controller calibration",MB_OK);
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)>=132&&LOWORD(a)<=134&&HIWORD(a)==CBN_SELCHANGE){
+ auto player=SendDlgItemMessageW(w,132,CB_GETCURSEL,0,0);
+ if(player>=0&&player<4){if(LOWORD(a)==132){refresh_remap(w,unsigned(player));refresh_calibration(w);}else{auto choice=SendMessageW(reinterpret_cast<HWND>(b),CB_GETCURSEL,0,0);if(choice>=0&&choice<14){auto& mapping=controller_profiles[player].mapping;if(LOWORD(a)==133)mapping.walk=remap_masks[choice];else mapping.attack=remap_masks[choice];}}}return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)>=128&&LOWORD(a)<=131&&HIWORD(a)==CBN_SELCHANGE){
+ unsigned player=LOWORD(a)-128;auto choice=SendMessageW(reinterpret_cast<HWND>(b),CB_GETCURSEL,0,0);
+ if(choice>=0&&choice<=4){player_providers.select(player,static_cast<mtb::input::InputProvider>(choice));controller_profiles[player].provider=static_cast<mtb::input::InputProvider>(choice);selected_inputs[player]={};}
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==127){
+ bool enable=IsDlgButtonChecked(w,127)==BST_CHECKED;
+ RAWINPUTDEVICE rid{0xff00,1,enable?DWORD(RIDEV_DEVNOTIFY):DWORD(RIDEV_REMOVE),enable?w:nullptr};
+ if(!RegisterRawInputDevices(&rid,1,sizeof(rid))){CheckDlgButton(w,127,custom_registered?BST_CHECKED:BST_UNCHECKED);return 0;}
+ custom_registered=enable;
+ for(auto& session:custom_sessions)session.disconnect(custom_bridge);
+ custom_devices={};custom_bridge.enable(enable);
+ if(enable){for(unsigned i=0;i<4;++i){custom_bridge.assign(i,i+1);custom_sessions[i].configure(i+1,mtb::input::HardwareTransport::USB_HID,1000);}}
+ return 0;
+ }
+ if(m==WM_INPUT&&custom_registered){
+ RAWINPUTHEADER header{};UINT size=sizeof(header);
+ if(GetRawInputData(reinterpret_cast<HRAWINPUT>(b),RID_HEADER,&header,&size,sizeof(header))==sizeof(header)&&header.dwType==RIM_TYPEHID){
+ RID_DEVICE_INFO info{};info.cbSize=sizeof(info);UINT bytes=sizeof(info);
+ if(GetRawInputDeviceInfoW(header.hDevice,RIDI_DEVICEINFO,&info,&bytes)!=UINT(-1)&&info.hid.usUsagePage==0xff00&&info.hid.usUsage==1 ){
+ unsigned slot=4;
+ for(unsigned i=0;i<4;++i)if(custom_devices[i]==header.hDevice){slot=i;break;}
+ if(slot==4)for(unsigned i=0;i<4;++i)if(!custom_devices[i]){slot=i;break;}
+ if(slot<4&&mtb::input::receive_custom_raw_input(reinterpret_cast<HRAWINPUT>(b),header.hDevice,custom_sessions[slot],custom_bridge,custom_calibration[slot],GetTickCount64()))custom_devices[slot]=header.hDevice;
+ }}
+ return DefWindowProcW(w,m,a,b);
+ }
+ if(m==WM_INPUT_DEVICE_CHANGE&&a==GIDC_REMOVAL){for(unsigned i=0;i<4;++i)if(custom_devices[i]==reinterpret_cast<HANDLE>(b)){custom_sessions[i].disconnect(custom_bridge);custom_devices[i]=nullptr;}return 0;}
+ if(m==WM_TIMER&&a==4){
+  if(!active_project_file.empty()&&hybrid_engine.project().open()){
+   auto recovery=active_project_file;recovery+=L".autosave.mtbx";
+   if(!hybrid_engine.save_project_file(recovery,2)&&status_label)
+    SetWindowTextW(status_label,L"Autosave checkpoint failed; the last project file and backups remain intact.");
+  }
+  return 0;
+ }
+ if(m==WM_TIMER&&a==3){
+  if(hybrid_engine.asset_imports().busy()){
+   mtb::hybrid::AssetImportCompletion<std::vector<std::uint8_t>> result;
+   if(hybrid_engine.asset_imports().poll(result)){
+    SetDlgItemTextW(w,235,result.state==mtb::sim_make::AssetState::Imported?L"File imported. Save project.":L"Import failed.");
+    SendMessageW(w,WM_COMMAND,MAKEWPARAM(231,BN_CLICKED),0);
+   }
+  }
+
+  hybrid_engine.render_audio_block();
+ using InputClock=std::chrono::steady_clock;
+ static auto window_start=InputClock::now(),previous=window_start;
+ static unsigned polls=0;static double worst_gap=0;
+ const auto poll_start=InputClock::now();
+ worst_gap=(std::max)(worst_gap,std::chrono::duration<double,std::milli>(poll_start-previous).count());previous=poll_start;++polls;
+ for(unsigned i=0;i<4;++i)if(custom_sessions[i].expire(custom_bridge,GetTickCount64()))custom_devices[i]=nullptr;
+ auto states=input_devices.read_all();
+ std::array<mtb::input::GamepadState,4> sdl_states{};
+#ifdef MTB_ENABLE_SDL3
+ sdl_states=sdl_devices.read_all();
+#endif
+ for(unsigned i=0;i<4;++i){selected_inputs[i]=player_providers.read(i,{states[i],sdl_states[i],custom_bridge.read(i)});mtb::input::map_gamepad(selected_inputs[i],controller_profiles[i].mapping,mapped_inputs[i]);}
+  hybrid_engine.update_inputs(selected_inputs);
+  if(hybrid_engine.project().open()){
+   static bool previous_primary=false,previous_jump=false,previous_interact=false;
+   const auto& actions=hybrid_engine.routed_inputs()[0];
+   const auto engine=hybrid_engine.project().setup().engine;
+   if(engine==mtb::sim_make::EngineId::Fighting&&actions.primary&&!previous_primary)
+    hybrid_engine.play_sound_event(mtb::audio::SpecialistAudioEngine::Fighting,mtb::audio::SoundEvent::FightingStrike);
+   else if(engine==mtb::sim_make::EngineId::Platformer&&actions.jump&&!previous_jump)
+    hybrid_engine.play_sound_event(mtb::audio::SpecialistAudioEngine::Platformer,mtb::audio::SoundEvent::PlatformerJump);
+   else if(engine==mtb::sim_make::EngineId::SurvivalHorror&&actions.interact&&!previous_interact)
+    hybrid_engine.play_sound_event(mtb::audio::SpecialistAudioEngine::SurvivalHorror,mtb::audio::SoundEvent::HorrorDoor);
+   else if(engine==mtb::sim_make::EngineId::TransportTycoon&&actions.interact&&!previous_interact)
+    hybrid_engine.play_sound_event(mtb::audio::SpecialistAudioEngine::SimMake,mtb::audio::SoundEvent::SimMakeConstruction);
+   previous_primary=actions.primary;previous_jump=actions.jump;previous_interact=actions.interact;
+  }
+ if(fighting_preview_active&&fighting_preview.roster().round().state()==mtb::fighting::RoundState::Fighting){
+ mtb::fighting::HitboxWorld world;
+ std::array<mtb::input::GamepadState,2> pads{{selected_inputs[0],selected_inputs[1]}};
+ const auto now=std::chrono::steady_clock::now();
+ fighting_accumulator+=std::clamp(std::chrono::duration<double>(now-fighting_clock).count(),0.0,0.08);fighting_clock=now;
+ for(unsigned steps=0;steps<8&&fighting_accumulator>=0.01&&fighting_preview.roster().round().state()==mtb::fighting::RoundState::Fighting;++steps){
+ fighting_accumulator-=0.01;
+#ifdef MTB_HM_AML_V10
+ if(!selected_inputs[1].connected && GetForegroundWindow()==w &&
+    (GetAsyncKeyState(VK_F8)&0x8000) && hybrid_engine.project().open() &&
+    hybrid_engine.project().setup().engine==mtb::sim_make::EngineId::Fighting){
+  mtb::hybrid::AgentState npc{fighting_positions[1].x,0};
+  if(hybrid_engine.tick_agent(npc,{fighting_positions[0].x,0},.01)){
+   pads[1].connected=true;
+   pads[1].lx=npc.action.move_x;
+   pads[1].buttons=npc.action.primary && fighting_preview_frame%30==0 ? 0x1000u : 0u;
+  }
+ }
+#endif
+ mtb::fighting::move_fighters(fighting_positions,pads,640,180,0.01);
+ if(mtb::fighting::build_fighter_hitboxes(fighting_positions,60,world)){
+ ++fighting_preview_frame;fighting_preview.tick(1,fighting_preview_frame,pads[0],world,1,4,100);fighting_preview.tick(2,fighting_preview_frame,pads[1],world,3,2,100);
+ }
+ }
+ auto h1=fighting_preview.roster().active_health(1),h2=fighting_preview.roster().active_health(2);wchar_t msg[128]{};swprintf_s(msg,L"P1 F%u HP %u / P2 F%u HP %u",h1?fighting_preview.roster().round().active(1)+1:0,h1?h1->hp:0,h2?fighting_preview.roster().round().active(2)+1:0,h2?h2->hp:0);SetDlgItemTextW(w,143,msg);for(int id=150;id<=151;++id)InvalidateRect(GetDlgItem(w,id),nullptr,FALSE);
+ }
+ static ULONGLONG last_test=0;
+ const auto test_now=GetTickCount64();
+ if(test_now-last_test>=100){
+ last_test=test_now;
+ auto player=SendDlgItemMessageW(w,132,CB_GETCURSEL,0,0);
+ if(player>=0&&player<4){const auto& state=selected_inputs[player];wchar_t report[256]{};
+ if(state.connected)swprintf_s(report,L"P%u  LX %.2f LY %.2f RX %.2f RY %.2f\nLT %.2f RT %.2f Buttons %08X",unsigned(player+1),state.lx,state.ly,state.rx,state.ry,state.lt,state.rt,unsigned(state.buttons));
+ else swprintf_s(report,L"P%u disconnected",unsigned(player+1));
+ SetDlgItemTextW(w,141,report);}
+ }
+ const double processing_ms=std::chrono::duration<double,std::milli>(InputClock::now()-poll_start).count();
+ static ULONGLONG last_diagnostics=0;
+ const auto now=GetTickCount64();
+ if(now-last_diagnostics<1000)return 0;
+ last_diagnostics=now;
+ std::wstring status=L"XInput: ";
+ for(unsigned i=0;i<4;++i){status+=L"P"+std::to_wstring(i+1)+(states[i].connected?L" connected  ":L" --  ");}
+ std::vector<mtb::input::HidDeviceInfo> devices;
+ if(mtb::input::discover_hid_devices(devices))status+=L" HID: "+std::to_wstring(devices.size());
+ else status+=L" HID scan failed";
+ if(custom_registered){status+=L" Custom:";for(unsigned i=0;i<4;++i)if(custom_sessions[i].connected())status+=L" P"+std::to_wstring(i+1);}
+ status+=L" Active:";for(unsigned i=0;i<4;++i)if(selected_inputs[i].connected){status+=L" P"+std::to_wstring(i+1);if(mapped_inputs[i].attack)status+=L"(attack)";if(mapped_inputs[i].walk)status+=L"(walk)";}
+ const double elapsed=std::chrono::duration<double>(poll_start-window_start).count();
+ if(elapsed>0){wchar_t metrics[128]{};swprintf_s(metrics,L" | %.1f Hz / max gap %.1f ms / work %.2f ms",polls/elapsed,worst_gap,processing_ms);status+=metrics;}
+ polls=0;worst_gap=0;window_start=poll_start;
+ if(input_diagnostics)SetWindowTextW(input_diagnostics,status.c_str());
+ return 0;
+ }
+ if(m==WM_TIMER&&a==1){
+  if(!frame_ok){viewport.cancel_tick();return 0;}
+  if(resizing){viewport.cancel_tick();character_tick=std::chrono::steady_clock::now();return 0;}
+  if(IsIconic(w)){viewport.cancel_tick();viewport.invalidate();character_tick=std::chrono::steady_clock::now();frames=0;fps=0;sample_start=std::chrono::steady_clock::now();cpu_monitor.reset();return 0;}
+  // Coalesce overdue preview requests. Keep the previous character tick
+  // until admitted so the animation advances by real elapsed time.
+  if(!viewport.admit_tick(dx12))return 0;
+  const auto ready_delay=viewport.consume_delay();
+  auto start=std::chrono::steady_clock::now();
+  RECT preview_rect{};GetClientRect(viewport_window,&preview_rect);
+  const auto filters=preferences.compute==mtb::settings::Compute::GPU||preferences.compute==mtb::settings::Compute::Automatic?
+     local_ai.gpu_filters():nullptr;
+  if(filters)filters->update_memory(dx12);
+  else local_ai.resume_gpu_study(start,[]{return mtb::read_uma_memory(dx12);});
+  if(auto_clock||simulate_clock){
+   if(playback_active()&&viewport.pacing().enabled()&&!preview_timer.failed()&&
+      (simulate_clock||(filters&&filters->radeon()&&!filters->conserving()&&filters->last_memory().can_resume())))
+    clock_trial.tick(start,preview_timer.active());
+   else clock_trial.pause();
+  }
+  mtb::gpu_lab::Incident incident;
+  const double animation_delta=(std::min)(250.0,std::chrono::duration<double,std::milli>(start-character_tick).count());character_tick=start;
+  if(character_mode&&fighting_preview_active&&!preview_characters.empty()){
+ std::uint64_t decoded_id=0;std::optional<mtb::RgbaImage> decoded;
+ if(roster_queue.poll(decoded_id,decoded)&&decoded&&roster_job_generation==roster_generation&&decoded_id>=3&&decoded_id<15){
+ unsigned team=static_cast<unsigned>((decoded_id-3)/6),slot=static_cast<unsigned>((decoded_id-3)%6);
+ const auto& entry=roster_config[team][slot];mtb::sprites::Atlas atlas;
+ if(mtb::sprites::directional_grid_atlas(decoded->width,decoded->height,entry.columns,entry.rows,entry.duration,entry.facings,atlas)&&add_preview_texture(decoded_id,*decoded)){roster_atlases[team][slot]=std::move(atlas);roster_loaded[team][slot]=true;}
+ }
+ for(unsigned team=0;team<2&&!roster_queue.busy();++team){
+ auto slot=fighting_preview.roster().round().active(team+1);
+ if(slot>=6||roster_attempted[team][slot]||roster_config[team][slot].path.empty())continue;
+ auto path=roster_config[team][slot].path;
+ if(roster_queue.start(3+team*6+slot,[path=std::move(path)]()->std::optional<mtb::RgbaImage>{
+ mtb::RgbaImage image;bool ok=false;HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(SUCCEEDED(hr)){ {Microsoft::WRL::ComPtr<IWICImagingFactory> factory;if(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))ok=mtb::load_image(factory.Get(),path.c_str(),image);}CoUninitialize();}
+ if(!ok)return std::nullopt;return image;
+ })){roster_attempted[team][slot]=true;roster_job_generation=roster_generation;}
+ }
+
+ mtb::scene2d::Scene scene;
+ if(fighting_animations.size()!=2){fighting_animations.assign(2,preview_characters.front());for(unsigned i=0;i<2;++i){fighting_animations[i].binding.id=i+1;fighting_animations[i].binding.atlas=nullptr;}}
+ auto& fighters=fighting_animations;
+ std::vector<mtb::sprites::TextureBinding> bindings;
+ for(unsigned i=0;i<2;++i){
+ auto p=fighting_positions[i];p.x*=preview_rect.right/640.0;p.width*=preview_rect.right/640.0;p.y=preview_rect.bottom*0.65;p.height=preview_rect.bottom*0.25;
+ fighters[i].binding.id=i+1;
+ fighters[i].animations=(i==1&&opponent_loaded)?mtb::sprites::AnimationSet{&opponent_atlas,&opponent_atlas,&opponent_atlas,&opponent_atlas}:preview_characters.front().animations;
+ if(fighter_clips_ready[i])fighters[i].animations=fighter_clips[i].animations();
+ const auto slot=fighting_preview.roster().round().active(i+1);
+ const bool roster_asset=slot<6&&roster_loaded[i][slot];
+ if(roster_asset){auto* atlas=&roster_atlases[i][slot];fighters[i].animations={atlas,atlas,atlas,atlas};}
+
+ fighters[i].moving=selected_inputs[i].connected&&std::abs(selected_inputs[i].lx)>0.15;
+ fighters[i].facing=(i==1&&opponent_loaded)||character_facings==1?0:(fighting_positions[i].x<fighting_positions[1-i].x?0:character_facings/2);
+ if(roster_asset){auto count=roster_atlases[i][slot].facings;fighters[i].facing=fighting_positions[i].x<fighting_positions[1-i].x?0:count/2;}
+ if(fighting_preview.attacking(i+1)){if(!fighters[i].controller.attack_active())fighters[i].controller.begin_attack();}else if(fighters[i].controller.attack_active())fighters[i].controller.finish_attack(fighters[i].moving,false);
+ if(fighting_preview.roster().active_health(i+1)){scene.add({i+1,p,0.5,true,true});bindings.push_back(roster_asset?mtb::sprites::TextureBinding{i+1,3+i*6+slot,roster_atlases[i][slot].width,roster_atlases[i][slot].height}:i==1&&opponent_loaded?mtb::sprites::TextureBinding{i+1,2,opponent_atlas.width,opponent_atlas.height}:mtb::sprites::TextureBinding{i+1,1,preview_atlas.width,preview_atlas.height});}
+ }
+ frame_ok=mtb::sprites::update_characters(fighters,animation_delta)&&character_preview.stage_frame(viewport,dx12,stage_background,stage_camera,stage_zoom,scene,fighters,bindings,preview_rect.right,preview_rect.bottom,monitoring,filters,&incident);
+ }
+ else if(character_mode){
+#ifdef MTB_HM_AML_V10
+   if(character_playing && GetForegroundWindow()==w && (GetAsyncKeyState(VK_F8)&0x8000)){
+    POINT cursor{};
+    const auto* sprite=character_scene.find(1);
+    if(sprite && GetCursorPos(&cursor) && ScreenToClient(viewport_window,&cursor)){
+     const auto& box=sprite->bounds;
+     const double xmax=(std::max)(0.,double(preview_rect.right)-box.width);
+     const double ymax=(std::max)(0.,double(preview_rect.bottom)-box.height);
+     mtb::hybrid::AgentGoal target{std::clamp(cursor.x-box.width/2,0.,xmax),
+                                   std::clamp(cursor.y-box.height/2,0.,ymax)};
+     mtb::hybrid::AgentState npc{box.x,box.y};
+     if(hybrid_engine.tick_agent(npc,target,(std::min)(.1,animation_delta*.001)))
+      character_scene.place(1,npc.x,npc.y);
+    }
+   }
+#endif
+   frame_ok=mtb::sprites::update_characters(preview_characters,character_playing?animation_delta:0)&&character_preview.frame(viewport,dx12,character_scene,preview_characters,{{1,1,preview_atlas.width,preview_atlas.height}},preview_rect.right,preview_rect.bottom,monitoring,filters,&incident);}
+  else {
+   const bool was_waiting=gpu_preview.waiting();
+   frame_ok=gpu_preview.frame(viewport,dx12,imported_image,UINT(preview_rect.right),UINT(preview_rect.bottom),
+                              monitoring,thumbnail_plan(),filters,&incident);
+   // The recorder rejected this list before submission. Retry on the
+   // original path while the viewport is still safe to reset.
+   if(!frame_ok&&incident.kind==mtb::gpu_lab::Fault::Preview&&viewport.frame_ready()&&dx12.active()){
+    gpu_preview.reset();
+    frame_ok=gpu_preview.frame(viewport,dx12,imported_image,UINT(preview_rect.right),UINT(preview_rect.bottom),
+                               monitoring,thumbnail_plan());
+   }
+   if(frame_ok&&was_waiting!=gpu_preview.waiting())refresh_status();
+  }
+  if(incident&&dx12.active()){
+   if(filters&&incident.transient())filters->update_memory(dx12,true);
+   local_ai.observe_gpu_fault(incident);
+  }
+  const bool retained=frame_ok&&(character_mode?character_preview.live().held():gpu_preview.held());
+  if(frame_ok&&!character_mode&&imported_image.pixels.empty()){
+   ++idle_ticks;
+   if(retained)++idle_holds;
+  }else if(retained&&!character_mode&&!gpu_preview.waiting())++held_images;
+  if(character_mode&&frame_ok&&!incident&&filters&&!filters->conserving()&&!retained&&character_preview.live().tuner().rounds())
+   local_ai.observe_live_window(filters,character_preview.live().tuner().window());
+  if(!frame_ok&&dx12.device()&&!dx12.active())
+   local_ai.observe_gpu_fault({mtb::gpu_lab::Fault::DeviceLost,mtb::gpu_lab::Method::Original,0,{}});
+  if(character_mode&&frame_ok&&!preview_characters.empty()){
+   const auto frame=preview_atlas.frame_for(preview_characters.front().facing,preview_characters.front().binding.time_ms);
+   const auto count=preview_atlas.frames.size()/character_facings;
+   if(frame<preview_atlas.frames.size()){const auto index=frame%count;SetScrollRange(GetDlgItem(w,124),SB_CTL,0,static_cast<int>(count-1),FALSE);SetScrollPos(GetDlgItem(w,124),SB_CTL,static_cast<int>(index),TRUE);const auto label=L"Frame: "+std::to_wstring(index+1)+L" / "+std::to_wstring(count);SetDlgItemTextW(w,123,label.c_str());}
+  }else SetDlgItemTextW(w,123,L"Frame: -");
+  auto end=std::chrono::steady_clock::now();
+  if(!frame_ok){viewport.cancel_tick();KillTimer(w,1);fps=0;frames=0;cpu_monitor.reset();refresh_status();return 0;}
+  if(!monitoring)return 0;
+  const double elapsed_ms=std::chrono::duration<double,std::milli>(end-start).count();
+  if(!retained&&(character_mode||!gpu_preview.waiting())&&viewport.presented_revision()){
+   const auto completed=std::chrono::duration<double,std::milli>(end.time_since_epoch()).count();
+   auto cadence=viewport.cadence(completed,ready_delay);
+   cadence.precise=preview_timer.active();
+   cadence.skipped=preview_timer.skipped();
+   if(history.presented(viewport.presented_revision(),elapsed_ms,viewport.gpu_ms(),false,false,
+                        viewport.stages(),cadence))++frames;
+  }
+  double elapsed=std::chrono::duration<double>(end-sample_start).count();
+  if(elapsed>=sample_seconds){fps=frames/elapsed;frames=0;sample_start=end;refresh_status();if(graph_window)InvalidateRect(graph_window,nullptr,FALSE);}
+  return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==101&&HIWORD(a)==BN_CLICKED){
+ monitoring=IsDlgButtonChecked(w,101)==BST_CHECKED;
+ preferences.monitoring=monitoring;
+ cpu_monitor.reset();
+ history.reset();if(graph_window)InvalidateRect(graph_window,nullptr,FALSE);frames=0;fps=0;sample_start=std::chrono::steady_clock::now();refresh_status();return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==103&&HIWORD(a)==BN_CLICKED){
+ if(!history.size()){MessageBoxW(w,L"No frame measurements available.",L"Performance export",MB_OK);return 0;}
+ try{auto p=config_path();if(p.empty())throw 1;std::filesystem::create_directories(p.parent_path());p=p.parent_path()/L"performance.csv";
+ const auto stages=p.parent_path()/L"performance-stages.csv";
+ const auto cadence=p.parent_path()/L"performance-cadence.csv";
+ if((std::filesystem::exists(p)||std::filesystem::exists(stages)||std::filesystem::exists(cadence))&&
+    MessageBoxW(w,L"Replace performance.csv, performance-stages.csv and performance-cadence.csv?",L"Performance export",MB_YESNO)!=IDYES)return 0;
+ const auto snapshot=history;
+ auto save=[&](const auto& path,bool detail){
+  std::ofstream out(path);
+  const bool ok=snapshot.export_csv(out,true,detail);
+  out.close();
+  if(!ok||!out)throw 1;
+ };
+ save(p,false);
+ save(stages,true);
+ std::ofstream timing(cadence);
+ if(!snapshot.export_cadence(timing))throw 1;
+ timing.close();
+ if(!timing)throw 1;
+ const auto message=p.wstring()+L"\n"+stages.wstring()+L"\n"+cadence.wstring();
+ MessageBoxW(w,message.c_str(),L"Performance reports saved",MB_OK);
+ }catch(...){MessageBoxW(w,L"Could not save performance report.",L"Performance export",MB_OK|MB_ICONERROR);}return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==102&&HIWORD(a)==CBN_SELCHANGE){
+ const auto i=SendMessageW(interval_control,CB_GETCURSEL,0,0);
+ const double intervals[]={0.5,1.0,2.0,5.0};
+ if(i>=0&&i<4){preferences.interval=static_cast<unsigned>(i);sample_seconds=intervals[i];frames=0;sample_start=std::chrono::steady_clock::now();}
+ return 0;
+ }
+ if(m==WM_COMMAND&&LOWORD(a)==170&&HIWORD(a)==CBN_SELCHANGE){
+  hybrid_engine.audio().stop();
+  const auto devices=hybrid_engine.audio().devices();
+  const int selected=static_cast<int>(SendMessageW(audio_device_control,CB_GETCURSEL,0,0));
+  if(selected>=0&&static_cast<std::size_t>(selected)<devices.size()){
+   const auto& device=devices[static_cast<std::size_t>(selected)];
+   auto audio_format=device.preferred;audio_format.frames_per_buffer=480;
+   if(hybrid_engine.configure_audio_output(device.id,audio_format)&&hybrid_engine.start_audio())
+    SetWindowTextW(status_label,L"Windows audio output changed successfully.");
+   else SetWindowTextW(status_label,L"Could not open selected audio output.");
+  }
+  return 0;
+ }
+ if(m==WM_COMMAND && HIWORD(a)==CBN_SELCHANGE){
+  using namespace mtb::settings;
+  const HWND source=reinterpret_cast<HWND>(b);
+  Preferences p=preferences;
+  if(source==controls[0]){
+   const int selected=static_cast<int>(SendMessageW(controls[0],CB_GETCURSEL,0,0));
+   if(selected<0||selected>=3)return 0;
+   p.graphics=static_cast<Graphics>(selected);
+   const auto changed=hybrid_engine.change_graphics(p.graphics);
+   if(changed!=mtb::Activation::Active&&changed!=mtb::Activation::AlreadyActive){
+    SendMessageW(controls[0],CB_SETCURSEL,static_cast<WPARAM>(preferences.graphics),0);
+    const wchar_t* reason=changed==mtb::Activation::Unregistered?L"The selected graphics provider is not connected yet.":changed==mtb::Activation::Unavailable?L"The selected graphics provider is not available on this PC.":changed==mtb::Activation::Busy?L"Stop the active renderer before changing graphics APIs.":L"The graphics provider could not be activated; the previous renderer was restored.";
+    MessageBoxW(w,reason,L"Graphics provider",MB_OK|MB_ICONWARNING);
+    refresh_status();return 0;
+   }
+  }else if(source==controls[1]){
+   const int selected=static_cast<int>(SendMessageW(controls[1],CB_GETCURSEL,0,0));
+   if(selected<0||selected>=4)return 0;
+   p.physics=static_cast<Physics>(selected);
+   const auto changed=hybrid_engine.change_physics(p.physics);
+   if(changed!=mtb::Activation::Active&&changed!=mtb::Activation::AlreadyActive){
+    SendMessageW(controls[1],CB_SETCURSEL,static_cast<WPARAM>(preferences.physics),0);
+    const wchar_t* reason=changed==mtb::Activation::Unregistered?L"The selected physics provider is not connected yet.":changed==mtb::Activation::Unavailable?L"The selected physics provider is not supported by this project or is unavailable.":L"The selected physics provider could not be activated; the previous provider was retained.";
+    MessageBoxW(w,reason,L"Physics provider",MB_OK|MB_ICONWARNING);
+    refresh_status();return 0;
+   }
+  }else if(source==controls[2]){
+   const int selected=static_cast<int>(SendMessageW(controls[2],CB_GETCURSEL,0,0));
+   if(selected<0||selected>=4)return 0;
+   p.compute=static_cast<Compute>(selected);
+  }else if(source==controls[3]){
+   p.online=SendMessageW(controls[3],CB_GETCURSEL,0,0)==1;
+  }else return 0;
+  if(!(source==controls[3]?local_ai.change_connectivity(p.online):hybrid_engine.update_preferences(p))){
+   for(unsigned i=0;i<4;++i){
+    const int value=i==0?static_cast<int>(preferences.graphics):i==1?static_cast<int>(preferences.physics):i==2?static_cast<int>(preferences.compute):(preferences.online?1:0);
+    SendMessageW(controls[i],CB_SETCURSEL,static_cast<WPARAM>(value),0);
+   }
+   MessageBoxW(w,L"The selected preference conflicts with the current project policy.",L"MTBStudioX Pro",MB_OK|MB_ICONWARNING);
+   return 0;
+  }
+  preferences=p;
+  refresh_status();
+  return 0;
+ }
+ if(m==WM_DESTROY){
+  local_ai.shutdown();
+#ifdef MTB_ENABLE_SDL3
+ sdl_devices.stop();
+#endif
+ KillTimer(w,3);KillTimer(w,4);input_diagnostics=nullptr;
+ try{auto p=config_path();if(!p.empty()){std::filesystem::create_directories(p.parent_path());auto dest=p.parent_path()/L"controllers.cfg";auto tmp=dest;tmp+=L".tmp";for(unsigned i=0;i<4;++i)controller_profiles[i].axes=custom_calibration[i];std::ofstream out(tmp);bool ok=mtb::input::save_profiles(out,controller_profiles);out.close();if(ok&&out)MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);}}catch(...){}
+ for(auto& session:custom_sessions)session.disconnect(custom_bridge);custom_bridge.enable(false);
+ if(custom_registered){RAWINPUTDEVICE rid{0xff00,1,RIDEV_REMOVE,nullptr};RegisterRawInputDevices(&rid,1,sizeof(rid));}
+ viewport.cancel_tick();KillTimer(w,1);
+ if(viewport.frame_ready()||!dx12.active()){reset_character_after_fence();gpu_preview.reset();}
+ viewport.stop(dx12);
+ resize_pipeline.stop();
+ if(!active_project_file.empty()&&!hybrid_engine.save_project_file(active_project_file,3))
+  MessageBoxW(w,L"Automatic project save failed. The last saved project and backups were left intact.",L"Hybrid Engine",MB_OK|MB_ICONWARNING);
+ hybrid_engine.shutdown();
+ try {auto p=config_path();if(!p.empty()){std::filesystem::create_directories(p.parent_path());auto tmp=p;tmp+=L".tmp";std::ofstream out(tmp);bool ok=mtb::settings::save(out,preferences);out.close();if(ok&&out)MoveFileExW(tmp.c_str(),p.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);}}catch(...){}
+ PostQuitMessage(0);return 0;}return DefWindowProcW(w,m,a,b);
+}
+static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b) noexcept {
+ try {
+  return proc_impl(w,m,a,b);
+ } catch(const std::exception& e) {
+  OutputDebugStringA("MTBStudioX Pro window callback exception: ");
+  OutputDebugStringA(e.what());
+  OutputDebugStringA("\n");
+  try {
+   auto path=std::filesystem::temp_directory_path()/L"MTBStudioX-startup-error.txt";
+   std::ofstream log(path,std::ios::app);
+   log<<"window-message="<<m<<" exception="<<e.what()<<"\n";
+  } catch(...) {}
+  if(m==WM_CREATE)return -1;
+  MessageBoxW(w,L"An internal error occurred in the MTBStudioX Pro window callback. A diagnostic was saved in the temporary folder.",L"MTBStudioX Pro",MB_OK|MB_ICONERROR);
+  PostQuitMessage(1);
+  return 0;
+ } catch(...) {
+  OutputDebugStringA("MTBStudioX Pro window callback: unknown exception\n");
+  try {
+   auto path=std::filesystem::temp_directory_path()/L"MTBStudioX-startup-error.txt";
+   std::ofstream log(path,std::ios::app);
+   log<<"window-message="<<m<<" unknown exception\n";
+  } catch(...) {}
+  if(m==WM_CREATE)return -1;
+  MessageBoxW(w,L"An unknown internal error occurred in MTBStudioX Pro. A diagnostic was saved in the temporary folder.",L"MTBStudioX Pro",MB_OK|MB_ICONERROR);
+  PostQuitMessage(1);
+  return 0;
+ }
+}
+
+static LONG WINAPI mtb_startup_exception_filter(EXCEPTION_POINTERS* info) noexcept {
+ try {
+  const DWORD code=(info&&info->ExceptionRecord)?info->ExceptionRecord->ExceptionCode:0;
+  const void* address=(info&&info->ExceptionRecord)?info->ExceptionRecord->ExceptionAddress:nullptr;
+  std::ofstream log(std::filesystem::temp_directory_path()/L"MTBStudioX-crash.txt",std::ios::app);
+  log<<"unhandled exception code=0x"<<std::hex<<code<<" address="<<address<<std::endl;
+  // Record module-relative offsets so a Release crash can be matched to the
+  // exact build map despite address randomization. Never log arguments.
+  const auto describe=[&](const void* pc){
+   HMODULE module=nullptr;
+   if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(pc),&module))return;
+   wchar_t name[MAX_PATH]{};
+   if(GetModuleFileNameW(module,name,MAX_PATH)>=MAX_PATH)return;
+   log<<std::filesystem::path(name).filename().u8string()<<"+0x"<<
+    (reinterpret_cast<std::uintptr_t>(pc)-reinterpret_cast<std::uintptr_t>(module))<<std::endl;
+  };
+  if(address)describe(address);
+  void* trace[32]{};
+  const auto depth=CaptureStackBackTrace(0,32,trace,nullptr);
+  for(USHORT i=0;i<depth;++i)describe(trace[i]);
+ } catch(...) {}
+ return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR args,int show){
+ verify_warp=args&&std::wstring(args)==L"--verify-dx12-warp";
+ SetUnhandledExceptionFilter(mtb_startup_exception_filter);
+ const HRESULT com_init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+ if(FAILED(com_init)&&com_init!=RPC_E_CHANGED_MODE)return 1;
+ WNDCLASSW c{};c.hInstance=h;c.lpfnWndProc=proc;c.lpszClassName=L"MTBNext";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
+ if(!RegisterClassW(&c))return 1;
+ WNDCLASSW graph{};graph.hInstance=h;graph.lpfnWndProc=graph_proc;graph.lpszClassName=L"MTBFrameGraph";if(!RegisterClassW(&graph))return 1;
+ WNDCLASSW preview{};preview.hInstance=h;preview.lpfnWndProc=image_preview_proc;preview.lpszClassName=L"MTBImagePreview";if(!RegisterClassW(&preview))return 1;
+ HWND w=CreateWindowW(c.lpszClassName,L"MTBStudioX Pro - Configuration Prototype",(WS_OVERLAPPEDWINDOW | WS_VSCROLL),CW_USEDEFAULT,CW_USEDEFAULT,660,1020,nullptr,nullptr,h,nullptr);
+ if(w){
+  ShowWindow(w,show);
+  MSG msg{};
+  for(;;){
+   if(auto_clock&&frame_ok&&(!viewport.pacing().enabled()||preview_timer.failed())){
+    auto_clock=false;
+    clock_fault=true;
+    clock_saved=local_ai.remember_clock_failure(preview_timer.failed());
+    clock_trial.pause();
+   }
+   const bool playing=frame_ok&&!resizing&&playback_active()&&viewport.pacing().enabled()&&!IsIconic(w);
+   if(!playing)clock_trial.pause();
+   const bool animate=playing&&(scheduled_preview||clock_trial.precise());
+   if(!animate)preview_timer.pause();
+   const HANDLE flip=viewport.pending_flip();
+   // When a frame is due but DXGI is busy, wait for that slot before
+   // arming another deadline. A single outstanding tick bounds latency.
+   const HANDLE event=flip?flip:animate?preview_timer.arm():nullptr;
+   if(event){
+    // A constant stream of messages can keep every relative wait from
+    // timing out. Also enforce an absolute deadline across those wakeups.
+    const bool late=flip?viewport.pacing().overdue():preview_timer.overdue();
+    const auto wake=late?WaitForSingleObject(event,0):
+        MsgWaitForMultipleObjectsEx(1,&event,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+    if(wake!=WAIT_OBJECT_0+1){
+     if(flip)viewport.resume_tick(wake==WAIT_OBJECT_0);
+     else preview_timer.consumed(wake==WAIT_OBJECT_0);
+     if(frame_ok&&!resizing)SendMessageW(w,WM_TIMER,1,0);
+     continue;
+    }
+    // A cross-thread SendMessage can wake us without a posted message.
+    if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))continue;
+    if(msg.message==WM_QUIT)break;
+    // Only the normal preview timer is redundant. Controller polling,
+    // recovery, model messages and paint requests still run immediately.
+    if(animate&&msg.hwnd==w&&msg.message==WM_TIMER&&msg.wParam==1)continue;
+   }else if(GetMessageW(&msg,nullptr,0,0)<=0)break;
+   if(!local_ai.translate(msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}
+  }
+ }
+ // A failed WM_CREATE can skip WM_DESTROY after enumerating audio devices.
+ hybrid_engine.set_audio_backend(nullptr);
+ if(SUCCEEDED(com_init))CoUninitialize();
+ return w?0:2;
+}
