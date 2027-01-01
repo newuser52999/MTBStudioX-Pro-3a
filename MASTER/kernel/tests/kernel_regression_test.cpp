@@ -383,13 +383,29 @@ static void q3_no_needless_purge() {
   for (auto &t : keep) t.wait();
 }
 
+// Round 5 S1: a helped job that is still running must not make its lane look
+// full (the helped counter moved only after the job finished).
+static void s1_helped_counted_at_claim() {
+  Config ca = on(1); ca.capacity[2] = 2;
+  Kernel a(ca), b(on(1));
+  std::atomic<bool> gate{false}, busy{false};
+  auto blocker = a.submit(Priority::Interactive, [&] { busy = true; while (!gate) std::this_thread::sleep_for(1ms); });
+  while (!busy) std::this_thread::sleep_for(1ms);
+  std::atomic<int> inner{int(Status::Pending)};
+  auto t1 = a.submit(Priority::Background, [&] { inner = int(a.submit(Priority::Background, [] {}).status()); });
+  auto t2 = a.submit(Priority::Background, [] {});
+  b.submit(Priority::Interactive, [&] { t1.wait(); }).wait(); // b's worker helps t1
+  CHECK(Status(inner.load()) != Status::Rejected);
+  gate = true; blocker.wait(); t2.wait();
+}
+
 int main() {
   d1_stats_race(); d2_reduce_unwind(); d3_grain_overflow(); d4_admission(); d5_shutdown_from_worker();
   d6_frame_protected(); d7_stats_after_wait(); d8_cross_kernel(); d10_service_lifetime(); d11_misc();
   n1_worker_shutdown_no_deadlock(); n2_cross_kernel_nesting(); n3_dependency_two_workers(); n6_chunk_cap();
   r1_helped_job_outlives_kernel(); r2_deep_chain(); r3_wait_for_timeout_on_worker(); r4_cross_shutdown();
   r5_no_stale_capacity(); r6_captures_before_signal();
-  q1_purge_outside_lock(); q2_throwing_callable(); q3_no_needless_purge();
+  q1_purge_outside_lock(); q2_throwing_callable(); q3_no_needless_purge(); s1_helped_counted_at_claim();
   std::printf("kernel_regression_test: %d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

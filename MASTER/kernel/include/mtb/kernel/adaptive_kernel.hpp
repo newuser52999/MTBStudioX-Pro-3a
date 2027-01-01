@@ -137,8 +137,12 @@ struct Claim {
   Clock::time_point deadline = Clock::time_point::max();
   virtual ~Claim() = default;
   virtual void finish(Status s) = 0;
-  bool run() {
+  // helper = true when a waiting worker claims this job: counted at claim time
+  // (not after the body), so a full lane can purge the stale entry while the
+  // helped job is still running (review round 5).
+  bool run(bool helper = false) {
     if (claimed.exchange(true)) return false;
+    if (helper && core) core->helped.fetch_add(1);
     Status st;
     {
       auto b = std::move(body);
@@ -191,7 +195,7 @@ inline constexpr int max_help_depth = 512;
 inline void help(Claim &c) {
   if (!current_kernel || help_depth >= max_help_depth) return;
   struct Depth { Depth() { ++help_depth; } ~Depth() { --help_depth; } } d;
-  if (c.run() && c.core) c.core->helped.fetch_add(1);
+  c.run(true);
 }
 } // namespace detail
 
@@ -359,10 +363,14 @@ public:
       if (q_[pi].size() >= cfg_.capacity[pi]) {
         const std::uint64_t h = core_->helped.load();
         if (h != last_helped_[pi]) {
-          last_helped_[pi] = h;
           auto keep = std::stable_partition(q_[pi].begin(), q_[pi].end(), [](const Job &j) { return !j.c->claimed.load(); });
-          purged.assign(std::make_move_iterator(keep), std::make_move_iterator(q_[pi].end()));
+          // Reserve first: if that throws, nothing has moved and the job is
+          // dropped (accounted, reservation released); the moves cannot throw.
+          try { purged.reserve(std::size_t(q_[pi].end() - keep)); }
+          catch (...) { l.unlock(); s->drop(Status::Rejected); throw; }
+          purged.insert(purged.end(), std::make_move_iterator(keep), std::make_move_iterator(q_[pi].end()));
           q_[pi].erase(keep, q_[pi].end());
+          last_helped_[pi] = h;
           ++purges_;
         }
       }

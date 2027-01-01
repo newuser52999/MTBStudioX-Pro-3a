@@ -10,13 +10,13 @@ step() { echo "== $*"; }
 bad() { echo "FAIL: $*"; fail=1; }
 run_tests() { # dir label env...
   local d=$1 label=$2; shift 2
-  [ -x "$d/kernel_test" ] && [ -x "$d/kernel_regression_test" ] || { bad "$label: binaries missing"; return; }
+  [ -x "$d/kernel_test" ] && [ -x "$d/kernel_regression_test" ] && [ -x "$d/kernel_oom_test" ] || { bad "$label: binaries missing"; return; }
   for i in $(seq 1 "$reps"); do
-    for t in kernel_test kernel_regression_test; do
+    for t in kernel_test kernel_regression_test kernel_oom_test; do
       env "$@" timeout 300 "$d/$t" > "$d/$t.$i.out" 2>&1 || { bad "$label $t run $i"; grep -m3 -E "FAIL|WARNING|ERROR" "$d/$t.$i.out"; }
     done
   done
-  tail -qn1 "$d"/kernel_test.1.out "$d"/kernel_regression_test.1.out 2>/dev/null | sed "s/^/   $label: /"
+  tail -qn1 "$d"/kernel_test.1.out "$d"/kernel_regression_test.1.out "$d"/kernel_oom_test.1.out 2>/dev/null | sed "s/^/   $label: /"
 }
 for cfg in "g++-14 c++20" "g++-14 c++26" "clang++ c++20" "clang++ c++26"; do
   set -- $cfg; d=$out/$1-$2

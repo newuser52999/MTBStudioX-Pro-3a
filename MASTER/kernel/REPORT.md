@@ -15,7 +15,7 @@ Ryzen AI 9 HX 470 / Radeon 890M / XDNA 2. Windows, DirectX 12, Vulkan, HIP and N
 | Area | Status | Evidence |
 |---|---|---|
 | README baseline (before and after changes) | **Completed** | AML 20/20 (max abs err 2.509e-14), 6/6 adapter tests, 15/15 decimal, 6 profiles; identical hashes before and after |
-| Opt-in kernel (worker budget, bounded queues, frame priority, cancellation, deadlines, overload, failure capture, memory admission, deterministic reduce, bounded cache) | **Completed (Linux)** | `bash MASTER/kernel/run_checks.sh`: `kernel_test` 159/159 and `kernel_regression_test` 57/57 on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan, 3 repeats each; the C++17 build must fail, and does |
+| Opt-in kernel (worker budget, bounded queues, frame priority, cancellation, deadlines, overload, failure capture, memory admission, deterministic reduce, bounded cache) | **Completed (Linux)** | `bash MASTER/kernel/run_checks.sh`: `kernel_test` 159/159 and `kernel_regression_test` 58/58, `kernel_oom_test` 3/3 on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan, 3 repeats each; the C++17 build must fail, and does |
 | Frame protection under background load | **Completed (Linux, synthetic 120 Hz loop)** | 0 hitches with the kernel vs 8–14 per 5 s with one thread per job (§4) |
 | C++20 / C++26 / Rust / Go / Python | **Completed (Linux)** | bit-identical results in all 28 comparable rows (§5) |
 | HM 2.5 below 2^-10,000,000 (offline) | **Completed for 8 cases** | independent GMP/MPFR check; §6 |
@@ -23,6 +23,7 @@ Ryzen AI 9 HX 470 / Radeon 890M / XDNA 2. Windows, DirectX 12, Vulkan, HIP and N
 | Independent review, round 2 (of the fixes) | **Completed: 3 deadlocks (N1–N3) and 5 minor issues found and fixed; D1 check strengthened; D9 check automated** | §8 |
 | Independent review, round 3 (help-while-waiting) | **Completed: 1 HIGH use-after-free and 5 other issues found and fixed; 2 documented as limits** | §8 |
 | Independent review, round 4 (round-3 fixes) | **Completed: 2 Medium and 2 Low defects fixed; 1 documented as a limit; 2000-iteration cross-kernel stress clean** | §8 |
+| Independent review, round 5 (round-4 fixes) | **Completed: 1 Medium and 1 Low defect fixed; 2000-iteration stress clean under ASan and TSan. The round-5 fixes themselves have not been independently re-reviewed** | §8 |
 | Windows 11 build, DX12/Vulkan/HIP, NPU, Radeon 890M, real frame/audio/input threads | **Blocked** (no hardware or Windows here) | §10 |
 | Integration into the desktop app / MASTER scheduler | **Proposed** | §11 |
 
@@ -300,6 +301,17 @@ cross-kernel waits, shutdowns and destruction order was clean under ASan and TSa
 My own mistake in this round: I first raised `r2_deep_chain` to 900 jobs, assuming two workers could
 help up to 2 × 512. It hung, because both workers had started before the chain was released, so only one could help.
 The supported depth is therefore `max_help_depth`, not `max_help_depth × workers`; the test and comments now say so.
+
+**Round 5** (a fifth reviewer, reviewing the round-4 fixes; 2000-iteration cross-kernel stress clean under ASan and TSan):
+
+| # | Defect | Fix | Check (fails on the round-4 header?) |
+|---|---|---|---|
+| S1 MED | the helped counter moved only after a helped job finished, so its stale entry made the lane look full for the job's whole run (spurious Reject) | counted when the helper claims the job | `s1_helped_counted_at_claim` (yes) |
+| S2 LOW | an allocation failure in the purge left the job unaccounted and leaked its reservation | reserve inside try/catch before anything moves; drop the job on failure | `kernel_oom_test` (yes: 1/3 on the old header) |
+
+The first version of `kernel_oom_test` replaced only some forms of `operator new`, and ASan flagged the
+resulting mismatch; all forms are now replaced. The round-5 fixes were verified by these checks failing on the old
+code and by the full gate, but **not by a further independent review**.
 
 **Known limits (not fixed):** dependency chains deeper than `max_help_depth` (512) can block. Destroying a kernel from
 one of its own workers is unsupported. Destroying it from another kernel's worker joins from that worker,
