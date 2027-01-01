@@ -238,19 +238,27 @@ static void r1_helped_job_outlives_kernel() {
   CHECK(ta.get() == 7);
 }
 
-// R2: a deep dependency chain completes without overflowing the stack.
+// R2 / round 4: a dependency chain shorter than max_help_depth completes,
+// and nesting never exceeds max_help_depth (the earlier 4096 cap overflowed
+// the stack with 2 KB jobs).
 static void r2_deep_chain() {
-  const int n = 3000;
+  const int n = 500; // < max_help_depth: 900 blocked when both workers started early (one helper)
   Config c = on(2); c.protect_worker0 = false; c.capacity[1] = n + 10;
   Kernel k(c);
   std::vector<Ticket<int>> t(n);
   std::atomic<bool> go{false};
+  std::atomic<int> deepest{0};
   for (int i = 0; i < n; ++i)
-    t[i] = k.submit(Priority::Interactive, [&, i] { while (!go) std::this_thread::yield(); return i + 1 < n ? int(t[i + 1].wait() == Status::Ok) : 1; });
+    t[i] = k.submit(Priority::Interactive, [&, i] {
+      while (!go) std::this_thread::yield();
+      int d = detail::help_depth, cur = deepest.load();
+      while (d > cur && !deepest.compare_exchange_weak(cur, d)) {}
+      return i + 1 < n ? int(t[i + 1].wait() == Status::Ok) : 1;
+    });
   go = true;
   auto s = t[0].wait_for(30s);
   CHECK(s && *s == Status::Ok);
-  CHECK(detail::max_help_depth <= 4096);
+  CHECK(deepest.load() <= 512 && detail::max_help_depth <= 512);
 }
 
 // R3: wait_for on a worker honours its timeout (it does not help).
@@ -313,12 +321,75 @@ static void r6_captures_before_signal() {
   CHECK(early == 0);
 }
 
+// Round 4 Q1: purging helped jobs must not destroy results under the kernel
+// lock (a result whose destructor calls back into the kernel deadlocked).
+static Kernel *q1_kernel = nullptr;
+struct CallsBack {
+  bool live = true;
+  CallsBack() = default;
+  CallsBack(const CallsBack &) = default;
+  CallsBack(CallsBack &&o) noexcept { o.live = false; }
+  ~CallsBack() { if (live && q1_kernel) (void)q1_kernel->stats(); }
+};
+static void q1_purge_outside_lock() {
+  Config c = on(1); c.capacity[2] = 4;
+  Kernel a(on(1)), b(c);
+  q1_kernel = &b;
+  std::atomic<bool> hold{true};
+  auto busy = b.submit(Priority::Interactive, [&] { while (hold) std::this_thread::sleep_for(1ms); });
+  a.submit(Priority::Interactive, [&] { for (int i = 0; i < 4; ++i) b.submit(Priority::Background, [] { return CallsBack{}; }).wait(); }).wait();
+  auto t5 = b.submit(Priority::Background, [] { return 1; }); // triggers the purge
+  CHECK(t5.status() != Status::Rejected && b.stats().purges == 1);
+  hold = false;
+  t5.wait();
+  q1_kernel = nullptr;
+}
+
+// Round 4 Q2: a callable that throws while being moved after admission still
+// reaches a terminal state and releases its reservation.
+struct ThrowOnMove {
+  static inline int moves = 0, throw_at = 0;
+  ThrowOnMove() = default;
+  ThrowOnMove(const ThrowOnMove &) { if (++moves == throw_at) throw std::runtime_error("copy"); }
+  ThrowOnMove(ThrowOnMove &&) { if (++moves == throw_at) throw std::runtime_error("move"); }
+  int operator()() const { return 1; }
+};
+static void q2_throwing_callable() {
+  for (int at = 1; at < 6; ++at) {
+    ThrowOnMove::moves = 0; ThrowOnMove::throw_at = at;
+    Config c = on(1); c.memory_limit = 100; c.memory_in_use = [] { return std::size_t(0); };
+    Kernel k(c);
+    Options o; o.memory_estimate = 60;
+    try { k.submit(Priority::Background, ThrowOnMove{}, o).wait(); } catch (const std::exception &) {}
+    auto st = k.stats();
+    CHECK(st.submitted == st.completed + st.failed + st.cancelled + st.deadline_missed + st.rejected);
+    CHECK(st.memory_reserved == 0);
+    ThrowOnMove::throw_at = 0;
+    CHECK(k.submit(Priority::Background, [] { return 1; }, o).wait() == Status::Ok);
+  }
+}
+
+// Round 4 Q3: a lane full of unclaimed jobs is not rescanned on every submit.
+static void q3_no_needless_purge() {
+  Config c = on(1); c.capacity[2] = 8;
+  Kernel k(c);
+  std::atomic<bool> hold{true};
+  auto busy = k.submit(Priority::Interactive, [&] { while (hold) std::this_thread::sleep_for(1ms); });
+  std::this_thread::sleep_for(20ms);
+  std::vector<Ticket<int>> keep;
+  for (int i = 0; i < 100; ++i) keep.push_back(k.submit(Priority::Background, [] { return 1; }));
+  CHECK(k.stats().rejected == 92 && k.stats().purges == 0);
+  hold = false;
+  for (auto &t : keep) t.wait();
+}
+
 int main() {
   d1_stats_race(); d2_reduce_unwind(); d3_grain_overflow(); d4_admission(); d5_shutdown_from_worker();
   d6_frame_protected(); d7_stats_after_wait(); d8_cross_kernel(); d10_service_lifetime(); d11_misc();
   n1_worker_shutdown_no_deadlock(); n2_cross_kernel_nesting(); n3_dependency_two_workers(); n6_chunk_cap();
   r1_helped_job_outlives_kernel(); r2_deep_chain(); r3_wait_for_timeout_on_worker(); r4_cross_shutdown();
   r5_no_stale_capacity(); r6_captures_before_signal();
+  q1_purge_outside_lock(); q2_throwing_callable(); q3_no_needless_purge();
   std::printf("kernel_regression_test: %d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

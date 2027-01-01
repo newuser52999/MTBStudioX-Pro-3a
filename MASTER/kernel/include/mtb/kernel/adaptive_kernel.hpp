@@ -28,8 +28,10 @@
 //   count, including the disabled/inline path.
 // * shutdown() cancels queued jobs; afterwards submit() runs inline. From a
 //   non-worker thread it also joins the workers. From any kernel's worker it
-//   only cancels and signals (joining there can deadlock); the destructor
-//   joins. Destroying a kernel from one of its own workers is not supported.
+//   only cancels and signals (joining there can deadlock). Destroy kernels
+//   from a non-worker thread: the destructor joins the workers, and doing that
+//   on a kernel's own worker, or on a worker another of its workers waits on,
+//   deadlocks or terminates.
 // C++20 (std::stop_token, std::jthread).
 #include <algorithm>
 #include <atomic>
@@ -107,6 +109,7 @@ struct Stats {
                 cancelled = 0, deadline_missed = 0, failed = 0;
   std::size_t queue_high_water[3] = {0, 0, 0};
   std::size_t memory_reserved = 0;
+  std::uint64_t purges = 0; // full-lane purges of already-helped jobs
   unsigned workers = 0;
   bool enabled = false;
 };
@@ -118,6 +121,7 @@ struct Core {
   std::mutex m;
   Stats stats;
   std::atomic<std::size_t> reserved{0};
+  std::atomic<std::uint64_t> helped{0}; // jobs run by a helping waiter (purge trigger)
   void bump(std::uint64_t Stats::*f) { std::lock_guard l(m); ++(stats.*f); }
   void release(std::size_t n) { if (n) reserved.fetch_sub(n); }
 };
@@ -176,15 +180,18 @@ struct Unit {};
 // The kernel whose worker is running on this thread (nullptr elsewhere).
 inline thread_local const Kernel *current_kernel = nullptr;
 inline thread_local int help_depth = 0;
-// Deeper chains block instead of recursing (stack safety; a 20k-deep chain
-// overflowed the stack under ASan). Dependency chains deeper than
-// max_help_depth x workers are unsupported: they block.
-inline constexpr int max_help_depth = 4096;
+// Limits nested helping; deeper waits block instead of recursing. This bounds
+// nesting, not stack bytes: each level adds the helped job's own frames. With
+// 8 MB worker stacks, 512 levels leave about 16 KB per level (a 4000-deep
+// chain of 2 KB jobs overflowed under the earlier 4096 cap). Dependency chains
+// deeper than max_help_depth are unsupported: they can block (other workers
+// help only if they are not themselves waiting on a running job).
+inline constexpr int max_help_depth = 512;
 // On a worker thread, run a not-yet-started job instead of blocking on it.
 inline void help(Claim &c) {
   if (!current_kernel || help_depth >= max_help_depth) return;
   struct Depth { Depth() { ++help_depth; } ~Depth() { --help_depth; } } d;
-  c.run();
+  if (c.run() && c.core) c.core->helped.fetch_add(1);
 }
 } // namespace detail
 
@@ -266,7 +273,7 @@ public:
   Kernel &operator=(const Kernel &) = delete;
   ~Kernel() { shutdown(); } // jthreads join on destruction
 
-  bool enabled() const { return cfg_.enabled && workers() > 0; }
+  bool enabled() const { return cfg_.enabled && !closing_.load() && workers() > 0; }
   unsigned workers() const { std::lock_guard l(core_->m); return core_->stats.workers; }
 
   // Cancels everything still queued and signals the workers to stop; enabled()
@@ -274,6 +281,7 @@ public:
   // thread it then joins the workers (concurrent non-worker callers
   // serialise). From any kernel's worker it returns without joining.
   void shutdown() {
+    closing_ = true; // enabled() is false from here on, even if this call returns early
     const bool on_worker = detail::current_kernel != nullptr;
     std::unique_lock once(shutdown_m_, std::defer_lock);
     if (on_worker) { if (!once.try_lock()) return; } else once.lock();
@@ -308,6 +316,9 @@ public:
     // shared_ptr cycle) and it only runs through a live shared_ptr. It uses
     // the shared Core, never the Kernel, so it may outlive the kernel.
     detail::State<R> *sp = s.get();
+    // If moving or copying the callable throws, the job still reaches a
+    // terminal state and its reservation is released (review: leaked before).
+    try {
     s->body = [sp, f = std::move(f)]() mutable -> Status {
       try {
         if constexpr (std::is_void_v<R0>) { f(); sp->value.emplace(); }
@@ -315,13 +326,20 @@ public:
         sp->core->release(sp->reserve); sp->core->bump(&Stats::completed);
         return Status::Ok;
       } catch (const std::exception &e) {
-        { std::lock_guard l(sp->m); sp->error = e.what(); }
+        try { std::lock_guard l(sp->m); sp->error = e.what(); } catch (...) {} // never escape run()
       } catch (...) {
-        { std::lock_guard l(sp->m); sp->error = "unknown exception"; }
+        try { std::lock_guard l(sp->m); sp->error = "unknown exception"; } catch (...) {}
       }
       sp->core->release(sp->reserve); sp->core->bump(&Stats::failed);
       return Status::Failed;
     };
+    } catch (...) {
+      s->claimed = true;
+      core_->release(s->reserve);
+      core_->bump(&Stats::failed);
+      s->finish(Status::Failed);
+      throw;
+    }
     s->stop = o.stop;
     s->deadline = o.deadline;
     Ticket<R> t(s);
@@ -331,13 +349,23 @@ public:
     // submit from one of *this* kernel's workers (which would wait on itself).
     if (!enabled() || detail::current_kernel == this) { core_->bump(&Stats::inline_runs); s->run(); return t; }
     const int pi = int(p);
+    std::vector<Job> purged; // destroyed after m_ is released (results may call back in)
     {
       std::unique_lock l(m_);
       if (closed_) { l.unlock(); core_->bump(&Stats::inline_runs); s->run(); return t; } // shutting down: inline
-      if (q_[pi].size() >= cfg_.capacity[pi])
-        // Jobs already run by a helping waiter stay queued until dequeued;
-        // purge them before deciding the lane is full.
-        std::erase_if(q_[pi], [](const Job &j) { return j.c->claimed.load(); });
+      // Jobs already run by a helping waiter stay queued until dequeued. When
+      // the lane is full, purge them, but only if some job was helped since the
+      // last purge, so a lane full of unclaimed work costs no O(n) scan.
+      if (q_[pi].size() >= cfg_.capacity[pi]) {
+        const std::uint64_t h = core_->helped.load();
+        if (h != last_helped_[pi]) {
+          last_helped_[pi] = h;
+          auto keep = std::stable_partition(q_[pi].begin(), q_[pi].end(), [](const Job &j) { return !j.c->claimed.load(); });
+          purged.assign(std::make_move_iterator(keep), std::make_move_iterator(q_[pi].end()));
+          q_[pi].erase(keep, q_[pi].end());
+          ++purges_;
+        }
+      }
       if (q_[pi].size() >= cfg_.capacity[pi]) {
         l.unlock();
         // Frame-critical work is never dropped: it runs on the caller.
@@ -393,11 +421,13 @@ public:
 
   Stats stats() const {
     std::size_t hw[3];
-    { std::lock_guard l(m_); std::copy(high_water_, high_water_ + 3, hw); }
+    std::uint64_t purges;
+    { std::lock_guard l(m_); std::copy(high_water_, high_water_ + 3, hw); purges = purges_; } // never nested with core_->m
     std::lock_guard l(core_->m);
     Stats s = core_->stats;
     std::copy(hw, hw + 3, s.queue_high_water);
     s.memory_reserved = core_->reserved.load();
+    s.purges = purges;
     return s;
   }
 
@@ -450,6 +480,9 @@ private:
   std::condition_variable_any cv_;
   std::deque<Job> q_[3];
   std::size_t high_water_[3] = {0, 0, 0}; // guarded by m_
+  std::uint64_t last_helped_[3] = {0, 0, 0}; // guarded by m_
+  std::uint64_t purges_ = 0;              // guarded by m_
+  std::atomic<bool> closing_{false};
   bool closed_ = false;                   // guarded by m_
   unsigned active_ = 0;                   // guarded by m_
   std::mutex shutdown_m_;

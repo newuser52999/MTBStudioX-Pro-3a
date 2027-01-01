@@ -15,13 +15,14 @@ Ryzen AI 9 HX 470 / Radeon 890M / XDNA 2. Windows, DirectX 12, Vulkan, HIP and N
 | Area | Status | Evidence |
 |---|---|---|
 | README baseline (before and after changes) | **Completed** | AML 20/20 (max abs err 2.509e-14), 6/6 adapter tests, 15/15 decimal, 6 profiles; identical hashes before and after |
-| Opt-in kernel (worker budget, bounded queues, frame priority, cancellation, deadlines, overload, failure capture, memory admission, deterministic reduce, bounded cache) | **Completed (Linux)** | `bash MASTER/kernel/run_checks.sh`: `kernel_test` 159/159 and `kernel_regression_test` 40/40 on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan, 3 repeats each; the C++17 build must fail, and does |
-| Frame protection under background load | **Completed (Linux, synthetic 120 Hz loop)** | 0 hitches with the kernel vs 8–11 per 5 s with one thread per job (§4) |
+| Opt-in kernel (worker budget, bounded queues, frame priority, cancellation, deadlines, overload, failure capture, memory admission, deterministic reduce, bounded cache) | **Completed (Linux)** | `bash MASTER/kernel/run_checks.sh`: `kernel_test` 159/159 and `kernel_regression_test` 57/57 on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan, 3 repeats each; the C++17 build must fail, and does |
+| Frame protection under background load | **Completed (Linux, synthetic 120 Hz loop)** | 0 hitches with the kernel vs 8–14 per 5 s with one thread per job (§4) |
 | C++20 / C++26 / Rust / Go / Python | **Completed (Linux)** | bit-identical results in all 28 comparable rows (§5) |
 | HM 2.5 below 2^-10,000,000 (offline) | **Completed for 8 cases** | independent GMP/MPFR check; §6 |
 | Independent review, round 1 | **Completed: 11 defects found and fixed** | each fix has a regression check (§8) |
 | Independent review, round 2 (of the fixes) | **Completed: 3 deadlocks (N1–N3) and 5 minor issues found and fixed; D1 check strengthened; D9 check automated** | §8 |
 | Independent review, round 3 (help-while-waiting) | **Completed: 1 HIGH use-after-free and 5 other issues found and fixed; 2 documented as limits** | §8 |
+| Independent review, round 4 (round-3 fixes) | **Completed: 2 Medium and 2 Low defects fixed; 1 documented as a limit; 2000-iteration cross-kernel stress clean** | §8 |
 | Windows 11 build, DX12/Vulkan/HIP, NPU, Radeon 890M, real frame/audio/input threads | **Blocked** (no hardware or Windows here) | §10 |
 | Integration into the desktop app / MASTER scheduler | **Proposed** | §11 |
 
@@ -134,16 +135,17 @@ All solves reach a relative residual below 1e-9. On this CPU AMG is the slowest 
 
 ### Frame impact (120 Hz frame loop doing real AML calls; background = continuous 32³ grid solves; 3 runs × 5 s each, final code)
 
-| Mode | Frame p99 interval (µs) | Hitches >12.5 ms | Background solves / 5 s |
-|---|---|---|---|
-| none | 8 430–8 443 | 0 | 0 |
-| one thread per job (BackgroundJob pattern, 4 in flight) | 12 916–13 676 | 8–11 | 263–267 |
-| existing `submit_grid` (single slot) | 8 437–8 454 | 0 | 133–138 |
-| kernel, 1 worker | 8 442–8 453 | 0 | 127–142 |
-| kernel, 2 workers | 8 435–8 488 | 0 | 131–142 |
+| Mode | Frame p99 interval (µs) | Hitches >12.5 ms | Background solves / 5 s | Peak RSS |
+|---|---|---|---|---|
+| none | 8 439–8 467 | 0–1 ¹ | 0 | 3.9–4.0 MB |
+| one thread per job (BackgroundJob pattern, 4 in flight) | 12 875–15 895 | 8–14 | 234–263 | 13.4–13.5 MB |
+| existing `submit_grid` (single slot) | 8 419–8 453 | 0 | 136–141 | 6.7–6.8 MB |
+| kernel, 1 worker | 8 434–8 447 | 0 | 137–139 | 8.1 MB |
+| kernel, 2 workers | 8 434–8 471 | 0 | 132–135 | 8.1–8.3 MB |
 
-Peak RSS: none 3.8–3.9 MB, thread-per-job 13.3–13.6 MB, existing 6.7–7.2 MB, kernel 8.0–8.6 MB (the earlier runs on this page; not re-recorded here).
-Across the four measurement rounds during development, thread-per-job ranged from 6 to 15 hitches per 5 s; the kernel was 0 every time.
+¹ One hitch in one of the three runs with no background work at all: VM scheduling noise.
+
+Across the five measurement rounds during development, thread-per-job ranged from 6 to 15 hitches per 5 s; the kernel was 0 every time.
 
 One thread per job gets about 1.8× the background throughput, but it takes that from the frame
 thread's core and causes visible hitches. The kernel keeps the frame interval the same as with
@@ -276,16 +278,32 @@ it does fail against the original code (34435a7).
 | # | Defect | Fix | Check (fails on the round-2 header?) |
 |---|---|---|---|
 | R1 HIGH | a job helped on kernel A's worker used kernel B after B was destroyed (use-after-free) | job accounting moved to a shared `Core`; jobs never touch the `Kernel` | `r1_helped_job_outlives_kernel` (ASan heap-use-after-free: yes) |
-| R2 MED | unbounded help recursion: stack overflow at a 100k-deep chain | help depth capped at 4096; deeper chains block | `r2_deep_chain` is a guard only (3000 deep); it cannot fail on the old code without a hang |
+| R2 MED | unbounded help recursion: stack overflow at a 100k-deep chain | help depth capped (now 512, see round 4); deeper chains can block | `r2_deep_chain` is a guard only (3000 deep); it cannot fail on the old code without a hang |
 | R3 MED | `wait_for` ignored its timeout on workers | `wait_for` never helps | `r3_wait_for_timeout_on_worker` (yes) |
 | R4 MED | two kernels shutting each other down from workers deadlocked (pre-existing) | no worker of any kernel joins in `shutdown()` | `r4_cross_shutdown` (yes: hangs) |
 | R5 LOW | helped jobs stayed queued and caused spurious Reject | claimed jobs purged before the capacity check | `r5_no_stale_capacity` (yes) |
 | R6 LOW | job captures destroyed after the waiter woke | captures destroyed before `finish()` | `r6_captures_before_signal` (yes, after fixing the check itself: its first version copied the capture, so it could not fail) |
 | R7 design | helping ignores lanes | documented: only a worker that is already blocked helps, and it runs only the job it waits on | — |
 
-**Known limits (not fixed):** dependency chains deeper than 4096 × workers block. Destroying a kernel from
+**Round 4** (a fourth reviewer, reviewing the round-3 fixes; its 2000-iteration stress of two kernels with random
+cross-kernel waits, shutdowns and destruction order was clean under ASan and TSan, with exact accounting):
+
+| # | Defect | Fix | Check (fails on the round-3 header?) |
+|---|---|---|---|
+| Q1 MED | the purge destroyed helped jobs' results while holding the kernel lock: a result whose destructor calls back into the kernel deadlocked | purged jobs moved out and destroyed after unlocking | `q1_purge_outside_lock` (yes: hangs) |
+| Q2 LOW | a callable that throws while being moved after admission left the job unaccounted and leaked its reservation (pre-existing) | job marked Failed, reservation released, exception rethrown | `q2_throwing_callable` (yes) |
+| Q3 LOW | O(n) purge under the lock on every submit to a full lane (43 µs at 16k) | purge only if some job was helped since the last purge; `Stats::purges` | `q3_no_needless_purge` (cannot compile against the old header: new counter) |
+| Q4 MED | the 4096 help-depth cap counted nesting, not stack bytes; a 4000-deep chain of 2 KB jobs overflowed | cap lowered to 512 (~16 KB of stack per level on 8 MB stacks); comment corrected | `r2_deep_chain` asserts observed depth ≤ 512 |
+| — | `enabled()` could briefly stay true when a worker's shutdown returned early; error-string `bad_alloc` could escape `run()` (both by reading) | `closing_` flag set first; error assignment cannot throw | by reading |
+| Q5 limit | destroying kernel B from kernel A's worker joins B's threads and can deadlock if a B worker waits on that A job | documented: destroy kernels from a non-worker thread | — |
+
+My own mistake in this round: I first raised `r2_deep_chain` to 900 jobs, assuming two workers could
+help up to 2 × 512. It hung, because both workers had started before the chain was released, so only one could help.
+The supported depth is therefore `max_help_depth`, not `max_help_depth × workers`; the test and comments now say so.
+
+**Known limits (not fixed):** dependency chains deeper than `max_help_depth` (512) can block. Destroying a kernel from
 one of its own workers is unsupported. Destroying it from another kernel's worker joins from that worker,
-and can block if a peer waits on that worker. A cycle of jobs that are *already running* and wait on each other still deadlocks
+and can block if a peer waits on that worker (destroy kernels from a non-worker thread). A cycle of jobs that are *already running* and wait on each other still deadlocks
 (helping can only claim jobs that have not started).
 
 Against the round-1 header, the new regression test deadlocks and is killed by the timeout (`run_checks.sh` counts that as a failure); against the final header it passes.
