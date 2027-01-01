@@ -223,10 +223,102 @@ static void n6_chunk_cap() {
   CHECK(st == Status::Rejected && r == 0);
 }
 
+// Third review R1: a job helped on another kernel's worker must not touch its
+// destroyed kernel (ASan/TSan).
+static void r1_helped_job_outlives_kernel() {
+  Kernel a(on(1));
+  auto b = std::make_unique<Kernel>(on(1));
+  std::atomic<bool> block{true}, started{false};
+  auto busy = b->submit(Priority::Interactive, [&] { while (block) std::this_thread::sleep_for(1ms); });
+  auto tb = b->submit(Priority::Interactive, [&] { started = true; std::this_thread::sleep_for(100ms); return 7; });
+  auto ta = a.submit(Priority::Interactive, [tb] { return tb.wait() == Status::Ok ? tb.get() : 0; });
+  while (!started) std::this_thread::sleep_for(1ms);
+  block = false;
+  b.reset(); // tb is still running on a's worker
+  CHECK(ta.get() == 7);
+}
+
+// R2: a deep dependency chain completes without overflowing the stack.
+static void r2_deep_chain() {
+  const int n = 3000;
+  Config c = on(2); c.protect_worker0 = false; c.capacity[1] = n + 10;
+  Kernel k(c);
+  std::vector<Ticket<int>> t(n);
+  std::atomic<bool> go{false};
+  for (int i = 0; i < n; ++i)
+    t[i] = k.submit(Priority::Interactive, [&, i] { while (!go) std::this_thread::yield(); return i + 1 < n ? int(t[i + 1].wait() == Status::Ok) : 1; });
+  go = true;
+  auto s = t[0].wait_for(30s);
+  CHECK(s && *s == Status::Ok);
+  CHECK(detail::max_help_depth <= 4096);
+}
+
+// R3: wait_for on a worker honours its timeout (it does not help).
+static void r3_wait_for_timeout_on_worker() {
+  Kernel k(on(1));
+  auto outer = k.submit(Priority::Interactive, [&] {
+    auto slow = std::make_shared<Ticket<int>>();
+    Kernel other(on(1));
+    std::atomic<bool> hold{true};
+    auto busy = other.submit(Priority::Interactive, [&] { while (hold) std::this_thread::sleep_for(1ms); return 0; });
+    *slow = other.submit(Priority::Interactive, [] { std::this_thread::sleep_for(300ms); return 1; });
+    const auto t0 = Clock::now();
+    auto r = slow->wait_for(5ms);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    hold = false;
+    slow->wait();
+    return !r && ms < 100 ? 1 : 0;
+  });
+  CHECK(outer.get() == 1);
+}
+
+// R4: two kernels shutting each other down from their workers complete.
+static void r4_cross_shutdown() {
+  auto a = std::make_unique<Kernel>(on(1)), b = std::make_unique<Kernel>(on(1));
+  auto ta = a->submit(Priority::Interactive, [&] { b->shutdown(); });
+  auto tb = b->submit(Priority::Interactive, [&] { a->shutdown(); });
+  auto sa = ta.wait_for(3s), sb = tb.wait_for(3s);
+  CHECK(sa && sb);
+  a.reset(); b.reset();
+}
+
+// R5: jobs already run by a helper do not count against queue capacity.
+static void r5_no_stale_capacity() {
+  Config c = on(1); c.capacity[2] = 4;
+  Kernel a(on(1)), b(c);
+  std::atomic<bool> hold{true};
+  auto busy = b.submit(Priority::Interactive, [&] { while (hold) std::this_thread::sleep_for(1ms); });
+  auto ta = a.submit(Priority::Interactive, [&] { int ok = 0; for (int i = 0; i < 4; ++i) ok += b.submit(Priority::Background, [] { return 1; }).wait() == Status::Ok; return ok; });
+  CHECK(ta.get() == 4);
+  auto t5 = b.submit(Priority::Background, [] { return 1; });
+  CHECK(t5.status() != Status::Rejected);
+  hold = false;
+  t5.wait();
+}
+
+// R6: a job's captures are destroyed before its ticket is signalled.
+static void r6_captures_before_signal() {
+  Kernel k(on(2));
+  int early = 0;
+  for (int i = 0; i < 50; ++i) {
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    // The deleter runs when the job's last capture dies; it is slow to widen
+    // the race window. (A capture type with a user-declared destructor would
+    // be copied, and the submitter's temporary would set the flag itself.)
+    std::shared_ptr<int> token(new int(1), [flag](int *p) { std::this_thread::sleep_for(2ms); *flag = true; delete p; });
+    auto t = k.submit(Priority::Interactive, [token = std::move(token)] { return *token; });
+    t.wait();
+    early += !flag->load();
+  }
+  CHECK(early == 0);
+}
+
 int main() {
   d1_stats_race(); d2_reduce_unwind(); d3_grain_overflow(); d4_admission(); d5_shutdown_from_worker();
   d6_frame_protected(); d7_stats_after_wait(); d8_cross_kernel(); d10_service_lifetime(); d11_misc();
   n1_worker_shutdown_no_deadlock(); n2_cross_kernel_nesting(); n3_dependency_two_workers(); n6_chunk_cap();
+  r1_helped_job_outlives_kernel(); r2_deep_chain(); r3_wait_for_timeout_on_worker(); r4_cross_shutdown();
+  r5_no_stale_capacity(); r6_captures_before_signal();
   std::printf("kernel_regression_test: %d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

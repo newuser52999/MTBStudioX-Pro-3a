@@ -6,26 +6,30 @@
 // * One shared worker budget, sized to leave `reserved_threads` hardware
 //   threads for render, physics, audio and input.
 // * Three bounded queues: FrameCritical > Interactive > Background.
-//   With two or more workers, worker 0 is reserved for FrameCritical work, so
-//   frame work never waits behind an Interactive or Background job.
-// * Cancellation through std::stop_token (checked at submit and at dequeue; a
-//   job that is already running must poll its own token), deadlines checked at
-//   dequeue, overload policy (Reject or RunInline; FrameCritical is never
-//   rejected), exceptions captured per job (the worker survives), memory
-//   admission for Background jobs including admitted-but-unfinished estimates.
+//   With two or more workers, worker 0 takes only FrameCritical work from the
+//   queues, so frame work never waits behind an Interactive or Background job.
+// * Ticket::wait() on a worker thread (of any kernel) helps: if the awaited job
+//   has not started, the waiter claims and runs it (exactly once, nesting at
+//   most max_help_depth deep), so dependent jobs cannot deadlock on a busy or
+//   reserved worker. Helping ignores lanes: a FrameCritical job that waits on a
+//   Background ticket runs that job itself. Ticket::wait_for() never helps, so
+//   timeouts are honoured. Non-worker threads (e.g. the frame thread) never
+//   run other jobs while waiting.
+// * Cancellation through std::stop_token (checked at submit and when a job is
+//   claimed; a running job must poll its own token), deadlines checked when a
+//   job is claimed, overload policy (Reject or RunInline; FrameCritical is
+//   never rejected), exceptions captured per job (the worker survives),
+//   memory admission for Background jobs including admitted-but-unfinished
+//   estimates.
+// * Job accounting lives in a shared Core, not in the Kernel, so a job helped
+//   on another kernel's worker never touches a destroyed kernel.
 // * deterministic_reduce(): chunking depends only on n and grain; results are
 //   combined in chunk order, so output is bitwise identical for any worker
 //   count, including the disabled/inline path.
-// * Blocking waits help instead of blocking: when a worker thread (of any
-//   kernel) waits on a ticket whose job has not started, it claims and runs
-//   that job itself. Jobs that wait on later jobs therefore cannot deadlock on
-//   a busy or reserved worker. Non-worker threads (e.g. the frame thread) never
-//   run other jobs while waiting.
-// * shutdown() cancels queued jobs; afterwards submit() runs inline. Called
-//   from a non-worker thread it also joins the workers. Called from one of this
-//   kernel's workers it only cancels and signals (joining peers there could
-//   deadlock); the destructor joins later. Destroying the kernel from one of
-//   its own workers is not supported (it would self-join).
+// * shutdown() cancels queued jobs; afterwards submit() runs inline. From a
+//   non-worker thread it also joins the workers. From any kernel's worker it
+//   only cancels and signals (joining there can deadlock); the destructor
+//   joins. Destroying a kernel from one of its own workers is not supported.
 // C++20 (std::stop_token, std::jthread).
 #include <algorithm>
 #include <atomic>
@@ -74,7 +78,7 @@ struct Config {
   unsigned workers = 0;          // 0 = auto (hardware threads - reserved)
   unsigned reserved_threads = 2; // left free for frame threads
   std::size_t capacity[3] = {64, 256, 1024};
-  bool protect_worker0 = true;   // worker 0 runs FrameCritical only (>= 2 workers)
+  bool protect_worker0 = true;   // worker 0 dequeues FrameCritical only (>= 2 workers)
   // Background admission: reject when memory_in_use() + reserved + estimate > limit.
   std::function<std::size_t()> memory_in_use;
   std::size_t memory_limit = 0;  // 0 = no memory admission
@@ -109,35 +113,61 @@ struct Stats {
 
 class Kernel;
 namespace detail {
-struct Claim { // exactly one of run/drop executes per job
+// Accounting shared by a kernel and every job it created (outlives both as needed).
+struct Core {
+  std::mutex m;
+  Stats stats;
+  std::atomic<std::size_t> reserved{0};
+  void bump(std::uint64_t Stats::*f) { std::lock_guard l(m); ++(stats.*f); }
+  void release(std::size_t n) { if (n) reserved.fetch_sub(n); }
+};
+
+// Exactly one of run() / drop() takes effect per job. The job's captures are
+// destroyed before the ticket is signalled.
+struct Claim {
   std::atomic<bool> claimed{false};
-  std::function<void()> body;          // runs the job, sets Ok/Failed
-  std::function<void(Status)> abandon; // sets Cancelled/DeadlineMissed/Rejected
+  std::function<Status()> body; // runs the job, stores value or error, accounts; returns Ok/Failed
+  std::shared_ptr<Core> core;
+  std::size_t reserve = 0;
   std::stop_token stop;
-  std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+  Clock::time_point deadline = Clock::time_point::max();
+  virtual ~Claim() = default;
+  virtual void finish(Status s) = 0;
   bool run() {
     if (claimed.exchange(true)) return false;
-    if (stop.stop_requested()) abandon(Status::Cancelled);
-    else if (std::chrono::steady_clock::now() > deadline) abandon(Status::DeadlineMissed);
-    else body();
-    body = nullptr; abandon = nullptr; // release captures promptly (winner only)
+    Status st;
+    {
+      auto b = std::move(body);
+      body = nullptr;
+      if (stop.stop_requested()) st = Status::Cancelled;
+      else if (Clock::now() > deadline) st = Status::DeadlineMissed;
+      else st = b();
+    } // captures destroyed here, before finish()
+    if (st != Status::Ok && st != Status::Failed) account_abandon(st);
+    finish(st);
     return true;
   }
   bool drop(Status st) {
     if (claimed.exchange(true)) return false;
-    abandon(st);
-    body = nullptr; abandon = nullptr;
+    { auto b = std::move(body); body = nullptr; }
+    account_abandon(st);
+    finish(st);
     return true;
   }
+  void account_abandon(Status st) {
+    if (!core) return;
+    core->release(reserve);
+    core->bump(st == Status::Cancelled ? &Stats::cancelled : st == Status::DeadlineMissed ? &Stats::deadline_missed : &Stats::rejected);
+  }
 };
-template <class T> struct State : Claim {
+template <class T> struct State final : Claim {
   std::mutex m;
   std::condition_variable cv;
   Status status = Status::Pending;
   std::optional<T> value;
   bool taken = false;
   std::string error;
-  void finish(Status s) {
+  void finish(Status s) override {
     { std::lock_guard l(m); status = s; }
     cv.notify_all();
   }
@@ -145,8 +175,17 @@ template <class T> struct State : Claim {
 struct Unit {};
 // The kernel whose worker is running on this thread (nullptr elsewhere).
 inline thread_local const Kernel *current_kernel = nullptr;
+inline thread_local int help_depth = 0;
+// Deeper chains block instead of recursing (stack safety; a 20k-deep chain
+// overflowed the stack under ASan). Dependency chains deeper than
+// max_help_depth x workers are unsupported: they block.
+inline constexpr int max_help_depth = 4096;
 // On a worker thread, run a not-yet-started job instead of blocking on it.
-inline void help(Claim &c) { if (current_kernel) c.run(); }
+inline void help(Claim &c) {
+  if (!current_kernel || help_depth >= max_help_depth) return;
+  struct Depth { Depth() { ++help_depth; } ~Depth() { --help_depth; } } d;
+  c.run();
+}
 } // namespace detail
 
 template <class T> class Ticket {
@@ -161,13 +200,11 @@ public:
     s_->cv.wait(l, [&] { return s_->status != Status::Pending; });
     return s_->status;
   }
-  // Very long waits (beyond ~100 years, e.g. duration::max()) behave as wait();
-  // libstdc++ overflows internally on such durations.
+  // Never helps, so the timeout is honoured. NaN or >= ~100 years behaves as
+  // wait() (libstdc++ overflows internally on such durations).
   template <class Rep, class Per> std::optional<Status> wait_for(std::chrono::duration<Rep, Per> d) const {
     check();
-    // NaN or >= ~100 years behaves as wait(); libstdc++ overflows internally.
     if (!(std::chrono::duration<double>(d).count() < 3.15e9)) return wait();
-    detail::help(*s_);
     std::unique_lock l(s_->m);
     if (!s_->cv.wait_for(l, d, [&] { return s_->status != Status::Pending; })) return std::nullopt;
     return s_->status;
@@ -203,8 +240,8 @@ class Kernel {
   struct Job { std::shared_ptr<detail::Claim> c; };
 
 public:
-  explicit Kernel(Config c = {}) : cfg_(std::move(c)) {
-    stats_.enabled = cfg_.enabled;
+  explicit Kernel(Config c = {}) : cfg_(std::move(c)), core_(std::make_shared<detail::Core>()) {
+    core_->stats.enabled = cfg_.enabled;
     if (!cfg_.enabled) return;
     unsigned n = cfg_.workers;
     if (n == 0) {
@@ -222,25 +259,24 @@ public:
       }
       active_ = unsigned(threads_.size());
     }
-    { std::lock_guard l(sm_); stats_.workers = active_; }
+    { std::lock_guard l(core_->m); core_->stats.workers = active_; }
     cv_.notify_all();
   }
   Kernel(const Kernel &) = delete;
   Kernel &operator=(const Kernel &) = delete;
-  ~Kernel() { shutdown(); }
+  ~Kernel() { shutdown(); } // jthreads join on destruction
 
-  bool enabled() const { return cfg_.enabled && stats_workers() > 0; }
-  unsigned workers() const { return stats_workers(); }
+  bool enabled() const { return cfg_.enabled && workers() > 0; }
+  unsigned workers() const { std::lock_guard l(core_->m); return core_->stats.workers; }
 
-  // Cancels everything still queued and signals the workers to stop. From a
-  // non-worker thread it then joins them (idempotent; concurrent non-worker
-  // callers serialise). From one of this kernel's workers it returns without
-  // joining; the destructor joins. Either way enabled() is false afterwards and
-  // later submit() calls run inline.
+  // Cancels everything still queued and signals the workers to stop; enabled()
+  // is false at once and later submit() calls run inline. From a non-worker
+  // thread it then joins the workers (concurrent non-worker callers
+  // serialise). From any kernel's worker it returns without joining.
   void shutdown() {
-    const bool on_own_worker = detail::current_kernel == this;
+    const bool on_worker = detail::current_kernel != nullptr;
     std::unique_lock once(shutdown_m_, std::defer_lock);
-    if (on_own_worker) { if (!once.try_lock()) return; } else once.lock();
+    if (on_worker) { if (!once.try_lock()) return; } else once.lock();
     std::deque<Job> drop[3];
     bool first = false;
     {
@@ -248,12 +284,12 @@ public:
       if (!closed_) { closed_ = first = true; for (int p = 0; p < 3; ++p) drop[p].swap(q_[p]); }
     }
     if (first) {
-      { std::lock_guard l(sm_); stats_.workers = 0; } // submits now run inline
+      { std::lock_guard l(core_->m); core_->stats.workers = 0; }
       for (auto &d : drop) for (auto &j : d) j.c->drop(Status::Cancelled);
       for (auto &t : threads_) t.request_stop();
       cv_.notify_all();
     }
-    if (!on_own_worker)
+    if (!on_worker)
       for (auto &t : threads_) if (t.joinable()) t.join();
   }
 
@@ -261,37 +297,30 @@ public:
     using R0 = std::invoke_result_t<F &>;
     using R = std::conditional_t<std::is_void_v<R0>, detail::Unit, R0>;
     auto s = std::make_shared<detail::State<R>>();
-    bump(&Stats::submitted);
-    const bool background = p == Priority::Background;
-    std::size_t reserve = 0;
+    s->core = core_;
+    core_->bump(&Stats::submitted);
     // Memory admission (enabled kernels only; the disabled path is unchanged).
-    if (cfg_.enabled && background && cfg_.memory_limit && cfg_.memory_in_use) {
-      if (!admit(o.memory_estimate)) { s->claimed = true; bump(&Stats::rejected); s->finish(Status::Rejected); return Ticket<R>(s); }
-      reserve = o.memory_estimate;
+    if (cfg_.enabled && p == Priority::Background && cfg_.memory_limit && cfg_.memory_in_use) {
+      if (!admit(o.memory_estimate)) { s->claimed = true; core_->bump(&Stats::rejected); s->finish(Status::Rejected); return Ticket<R>(s); }
+      s->reserve = o.memory_estimate;
     }
-    auto release = [this, reserve] { if (reserve) reserved_.fetch_sub(reserve); };
-    // Body and abandon capture the state by raw pointer: the state owns them
-    // (no shared_ptr cycle) and they only run through a live shared_ptr.
+    // The body captures the state by raw pointer: the state owns the body (no
+    // shared_ptr cycle) and it only runs through a live shared_ptr. It uses
+    // the shared Core, never the Kernel, so it may outlive the kernel.
     detail::State<R> *sp = s.get();
-    s->body = [sp, f = std::move(f), this, release]() mutable {
+    s->body = [sp, f = std::move(f)]() mutable -> Status {
       try {
         if constexpr (std::is_void_v<R0>) { f(); sp->value.emplace(); }
         else sp->value.emplace(f());
-        release(); bump(&Stats::completed); sp->finish(Status::Ok);
+        sp->core->release(sp->reserve); sp->core->bump(&Stats::completed);
+        return Status::Ok;
       } catch (const std::exception &e) {
-        release(); bump(&Stats::failed);
         { std::lock_guard l(sp->m); sp->error = e.what(); }
-        sp->finish(Status::Failed);
       } catch (...) {
-        release(); bump(&Stats::failed);
         { std::lock_guard l(sp->m); sp->error = "unknown exception"; }
-        sp->finish(Status::Failed);
       }
-    };
-    s->abandon = [sp, this, release](Status st) {
-      release();
-      bump(st == Status::Cancelled ? &Stats::cancelled : st == Status::DeadlineMissed ? &Stats::deadline_missed : &Stats::rejected);
-      sp->finish(st);
+      sp->core->release(sp->reserve); sp->core->bump(&Stats::failed);
+      return Status::Failed;
     };
     s->stop = o.stop;
     s->deadline = o.deadline;
@@ -300,15 +329,19 @@ public:
     if (Clock::now() > o.deadline) { s->drop(Status::DeadlineMissed); return t; }
     // Inline path: disabled or shut-down kernel, no workers, or a nested
     // submit from one of *this* kernel's workers (which would wait on itself).
-    if (!enabled() || detail::current_kernel == this) { bump(&Stats::inline_runs); s->run(); return t; }
+    if (!enabled() || detail::current_kernel == this) { core_->bump(&Stats::inline_runs); s->run(); return t; }
     const int pi = int(p);
     {
       std::unique_lock l(m_);
-      if (closed_) { l.unlock(); bump(&Stats::inline_runs); s->run(); return t; } // shutting down: inline
+      if (closed_) { l.unlock(); core_->bump(&Stats::inline_runs); s->run(); return t; } // shutting down: inline
+      if (q_[pi].size() >= cfg_.capacity[pi])
+        // Jobs already run by a helping waiter stay queued until dequeued;
+        // purge them before deciding the lane is full.
+        std::erase_if(q_[pi], [](const Job &j) { return j.c->claimed.load(); });
       if (q_[pi].size() >= cfg_.capacity[pi]) {
         l.unlock();
         // Frame-critical work is never dropped: it runs on the caller.
-        if (o.overflow == Overflow::RunInline || p == Priority::FrameCritical) { bump(&Stats::inline_runs); s->run(); }
+        if (o.overflow == Overflow::RunInline || p == Priority::FrameCritical) { core_->bump(&Stats::inline_runs); s->run(); }
         else s->drop(Status::Rejected);
         return t;
       }
@@ -332,7 +365,7 @@ public:
     // Each chunk is a job record; refuse absurd counts instead of throwing
     // from vector::reserve (or exhausting memory).
     if (chunks > max_reduce_chunks) return {Status::Rejected, R{}};
-    auto fn = std::make_shared<ChunkFn>(std::move(chunk));   // shared: outlives any unwinding
+    auto fn = std::make_shared<ChunkFn>(std::move(chunk)); // shared: outlives any unwinding
     std::vector<Ticket<R>> parts;
     struct WaitAll { // runs on every exit path, including exceptions
       std::vector<Ticket<R>> &v;
@@ -361,30 +394,27 @@ public:
   Stats stats() const {
     std::size_t hw[3];
     { std::lock_guard l(m_); std::copy(high_water_, high_water_ + 3, hw); }
-    std::lock_guard l(sm_);
-    Stats s = stats_;
+    std::lock_guard l(core_->m);
+    Stats s = core_->stats;
     std::copy(hw, hw + 3, s.queue_high_water);
-    s.memory_reserved = reserved_.load();
+    s.memory_reserved = core_->reserved.load();
     return s;
   }
 
 private:
-  unsigned stats_workers() const { std::lock_guard l(sm_); return stats_.workers; }
-  void bump(std::uint64_t Stats::*f) { std::lock_guard l(sm_); ++(stats_.*f); }
-
   // Saturating admission that also counts admitted-but-unfinished estimates.
   bool admit(std::size_t estimate) {
     const std::size_t used = cfg_.memory_in_use();
-    std::size_t cur = reserved_.load();
+    std::size_t cur = core_->reserved.load();
     for (;;) {
       const std::size_t lim = cfg_.memory_limit;
       if (estimate > lim || used > lim - estimate || cur > lim - estimate - used) return false;
-      if (reserved_.compare_exchange_weak(cur, cur + estimate)) return true;
+      if (core_->reserved.compare_exchange_weak(cur, cur + estimate)) return true;
     }
   }
 
-  // Highest priority index worker idx may take (called with m_ held). With a
-  // single worker nothing is reserved, otherwise lower lanes would starve.
+  // Highest priority index worker idx may dequeue (called with m_ held). With
+  // a single worker nothing is reserved, otherwise lower lanes would starve.
   int lanes(unsigned idx) const noexcept { return (cfg_.protect_worker0 && idx == 0 && active_ > 1) ? 0 : 2; }
   bool take(unsigned idx, Job &out) {
     const int last = lanes(idx);
@@ -415,16 +445,14 @@ private:
   }
 
   Config cfg_;
+  std::shared_ptr<detail::Core> core_;
   mutable std::mutex m_;
   std::condition_variable_any cv_;
   std::deque<Job> q_[3];
   std::size_t high_water_[3] = {0, 0, 0}; // guarded by m_
   bool closed_ = false;                   // guarded by m_
   unsigned active_ = 0;                   // guarded by m_
-  std::atomic<std::size_t> reserved_{0};
   std::mutex shutdown_m_;
-  mutable std::mutex sm_;
-  Stats stats_;
   std::vector<std::jthread> threads_;
 };
 
