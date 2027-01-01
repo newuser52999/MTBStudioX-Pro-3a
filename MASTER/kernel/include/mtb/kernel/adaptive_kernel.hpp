@@ -157,8 +157,7 @@ struct Core {
   Stats stats;
   std::atomic<std::size_t> reserved{0};
   std::atomic<std::uint64_t> helped{0}; // jobs claimed by a helping waiter (purge trigger)
-  std::atomic<int> workers{0};          // worker threads serving this kernel
-  std::atomic<int> blocked{0};          // of those, currently blocked in Ticket::wait()
+
   void bump(std::uint64_t Stats::*f) { std::lock_guard l(m); ++(stats.*f); }
   void release(std::size_t n) { if (n) reserved.fetch_sub(n); }
 };
@@ -185,8 +184,12 @@ struct Trampoline {
   // until done() holds. Used before a thread blocks in Ticket::wait(): nobody
   // else would ever run them (review: a disabled-kernel job that waited on a
   // submit_after ticket registered inside it blocked forever).
-  template <class Done> static void drain(Done done) {
+  static bool has_pending() { auto *q = active(); return q && !q->empty(); }
+  template <class Done> static void drain(Done done, int &depth, int max_depth) {
     auto *q = active();
+    if (depth >= max_depth) return; // nested drains are bounded like helping
+    ++depth;
+    struct Back { int &d; ~Back() { --d; } } back{depth};
     while (q && !q->empty() && !done()) {
       auto g = std::move(q->front());
       q->pop_front();
@@ -217,7 +220,7 @@ struct Claim {
 
   virtual ~Claim() = default;
   virtual void signal(Status s) = 0;        // publish to waiters
-  virtual void set_error(std::string e) = 0;
+  virtual void set_error(const char *e) noexcept = 0;
 
   void finish(Status s) {
     terminal = s;
@@ -259,10 +262,13 @@ struct Claim {
     finish(st);
     return true;
   }
-  bool drop(Status st, const char *why = nullptr) {
+  // extra: an additional counter bumped before waiters are woken (review: a
+  // counter bumped after drop() was stale when wait() returned).
+  bool drop(Status st, const char *why = nullptr, std::uint64_t Stats::*extra = nullptr) {
     if (claimed.exchange(true)) return false;
     { auto b = std::move(body); body = nullptr; }
     if (why) set_error(why);
+    if (extra && core) core->bump(extra);
     account_abandon(st);
     finish(st);
     return true;
@@ -288,8 +294,8 @@ template <class T> struct State final : Claim {
     { std::lock_guard l(m); status = s; }
     cv.notify_all();
   }
-  void set_error(std::string e) override {
-    try { std::lock_guard l(m); error = std::move(e); } catch (...) {}
+  void set_error(const char *e) noexcept override {
+    try { std::lock_guard l(m); error = e; } catch (...) {} // string built inside the guard (review: OOM lost a job)
   }
 };
 struct Unit {};
@@ -380,13 +386,12 @@ inline Help help(Claim &c) {
   struct Depth { Depth() { ++help_depth; } ~Depth() { --help_depth; } } d;
   return c.run(true) ? Help::Ran : Help::Taken;
 }
-// True if some worker of the job's kernel, other than this thread, is not
-// blocked in a wait and could still run it.
-inline bool job_kernel_has_free_worker(const Claim &c) noexcept {
-  if (!c.core) return false;
-  const int mine = current_core == c.core.get() ? 1 : 0;
-  return c.core->workers.load() - c.core->blocked.load() - mine > 0;
-}
+// At the help limit a worker may not run the awaited (unstarted) job itself.
+// It keeps helping for this long; if nobody has claimed the job by then, the
+// wait is refused (recoverable) instead of risking a permanent block. (A
+// "free worker" estimate used before could double-count the waiter or count a
+// worker that never frees up; review D5/D6.)
+inline constexpr std::chrono::milliseconds limited_wait_grace{200};
 
 // Wait-for graph over threads: which job each blocked thread waits on.
 // enter() registers the wait unless it would close a cycle (checked and
@@ -398,23 +403,49 @@ public:
   bool enter(const Claim *c) {
     const auto self = std::this_thread::get_id();
     std::lock_guard l(m_);
-    const Claim *cur = c;
-    for (int i = 0; i < 100000 && cur; ++i) {
-      const auto r = cur->runner.load();
-      if (r == std::thread::id()) break;   // not running yet / finished: no cycle through it
-      if (r == self) return false;          // it runs on me (or waits, transitively, on me)
-      auto it = waiting_.find(r);
-      if (it == waiting_.end()) break;      // its runner is not blocked
-      cur = it->second;
-    }
-    waiting_[self] = c;
+    if (closes_cycle(c, self)) return false;
+    waiting_[self].push_back(c); // a stack: nested waits reached through helping keep the outer entry
     return true;
   }
-  void leave() { std::lock_guard l(m_); waiting_.erase(std::this_thread::get_id()); }
+  void leave() {
+    std::lock_guard l(m_);
+    auto it = waiting_.find(std::this_thread::get_id());
+    if (it == waiting_.end()) return;
+    it->second.pop_back();
+    if (it->second.empty()) waiting_.erase(it);
+  }
 
 private:
+  // Depth-first search from c: a running job leads to the job its runner is
+  // blocked on (its innermost wait); an unreleased job leads to each of its
+  // unfinished dependencies (review D1: a cycle through an unreleased
+  // dependant was missed). Bounded.
+  bool closes_cycle(const Claim *c, std::thread::id self) {
+    std::vector<const Claim *> stack{c};
+    std::vector<const Claim *> seen;
+    int budget = 100000;
+    while (!stack.empty() && budget-- > 0) {
+      const Claim *cur = stack.back();
+      stack.pop_back();
+      if (!cur || std::find(seen.begin(), seen.end(), cur) != seen.end()) continue;
+      seen.push_back(cur);
+      const auto r = cur->runner.load();
+      if (r == self) return true;
+      if (r != std::thread::id()) {
+        auto it = waiting_.find(r);
+        if (it != waiting_.end() && !it->second.empty()) stack.push_back(it->second.back());
+        continue;
+      }
+      if (!cur->released.load()) {
+        auto *mut = const_cast<Claim *>(cur);
+        std::lock_guard l(mut->cm);
+        for (auto &d : mut->deps) if (d && d->terminal.load() == Status::Pending) stack.push_back(d.get());
+      }
+    }
+    return false;
+  }
   std::mutex m_;
-  std::unordered_map<std::thread::id, const Claim *> waiting_;
+  std::unordered_map<std::thread::id, std::vector<const Claim *>> waiting_;
 };
 
 // Joins worker threads handed over by a Kernel destroyed on a worker thread.
@@ -477,40 +508,51 @@ public:
   Status wait() const {
     check();
     auto done = [&] { std::lock_guard l(s_->m); return s_->status != Status::Pending; };
-    detail::Trampoline::drain(done); // callbacks this thread deferred: nobody else runs them
+    detail::Trampoline::drain(done, detail::help_depth, detail::max_help_depth); // own deferred callbacks
+    // Past the nesting limit this thread may not drain further; if the job is
+    // still waiting on callbacks only this thread can run, blocking would never
+    // end (review: a 10000-deep nested drain hung), so refuse.
+    if (!done() && detail::help_depth >= detail::max_help_depth && detail::Trampoline::has_pending()) return refuse();
     auto h = detail::help(*s_);
     if (done()) return status();
-    const bool worker = h != detail::Help::NotWorker;
-    if (h == detail::Help::Limited && !s_->claimed.load() && !detail::job_kernel_has_free_worker(*s_)) return refuse();
     if (!detail::WaitGraph::get().enter(s_.get())) return refuse();
     struct Leave { ~Leave() { detail::WaitGraph::get().leave(); } } leave;
-    if (!worker) {
+    if (h == detail::Help::NotWorker) {
       std::unique_lock l(s_->m);
       s_->cv.wait(l, [&] { return s_->status != Status::Pending; });
       return s_->status;
     }
-    // Worker threads block in short slices and keep helping: the job may be
-    // released or queued later (a dependency finishing elsewhere), and then
-    // this thread may be the only one free to run it.
-    struct Blocked {
-      detail::Core *c = detail::current_core;
-      Blocked() { if (c) c->blocked.fetch_add(1); }
-      ~Blocked() { if (c) c->blocked.fetch_sub(1); }
-    } blocked;
+    // Worker threads block in short slices (1 ms, backing off to 8 ms) and
+    // keep helping: the job may be released or queued later, and this thread
+    // may be the only one free to run it. At the help limit, an unstarted job
+    // nobody has claimed within limited_wait_grace is refused.
+    auto limited_since = Clock::time_point::max();
+    auto slice = std::chrono::milliseconds(1);
     for (;;) {
+      if (h == detail::Help::Limited && !s_->claimed.load()) {
+        const auto now = Clock::now();
+        if (limited_since == Clock::time_point::max()) limited_since = now;
+        else if (now - limited_since > detail::limited_wait_grace) return refuse();
+      } else {
+        limited_since = Clock::time_point::max();
+      }
       {
         std::unique_lock l(s_->m);
-        if (s_->cv.wait_for(l, std::chrono::milliseconds(1), [&] { return s_->status != Status::Pending; })) return s_->status;
+        if (s_->cv.wait_for(l, slice, [&] { return s_->status != Status::Pending; })) return s_->status;
       }
+      slice = std::min(slice * 2, std::chrono::milliseconds(8));
       h = detail::help(*s_);
       if (done()) return status();
-      if (h == detail::Help::Limited && !s_->claimed.load() && !detail::job_kernel_has_free_worker(*s_)) return refuse();
     }
   }
   // Never helps and never refuses, so the timeout is honoured. NaN or >= ~100
   // years behaves as an unchecked blocking wait.
+  // Like wait(), it first runs callbacks this thread deferred (review D3: on a
+  // disabled kernel a job waiting with wait_for inside a callback timed out).
   template <class Rep, class Per> std::optional<Status> wait_for(std::chrono::duration<Rep, Per> d) const {
     check();
+    detail::Trampoline::drain([&] { std::lock_guard g(s_->m); return s_->status != Status::Pending; },
+                              detail::help_depth, detail::max_help_depth);
     std::unique_lock l(s_->m);
     if (!(std::chrono::duration<double>(d).count() < 3.15e9)) {
       s_->cv.wait(l, [&] { return s_->status != Status::Pending; });
@@ -602,7 +644,6 @@ public:
       sh_->active = unsigned(threads_.size());
     }
     { std::lock_guard l(sh_->core->m); sh_->core->stats.workers = sh_->active; }
-    sh_->core->workers = int(sh_->active);
     sh_->cv.notify_all();
   }
   Kernel(const Kernel &) = delete;
@@ -633,7 +674,6 @@ public:
     }
     if (first) {
       { std::lock_guard l(sh_->core->m); sh_->core->stats.workers = 0; }
-      sh_->core->workers = 0;
       for (auto &d : drop) for (auto &j : d) j.c->drop(Status::Cancelled);
       for (auto &t : threads_) t.request_stop();
       sh_->cv.notify_all();
@@ -684,7 +724,7 @@ public:
           if (j->bad.load() != int(Status::Ok)) {
             const std::string why = std::string("dependency ") + to_string(Status(j->bad.load()));
             // Stays unreleased: a helper must never run it (drop claims it).
-            if (s->drop(Status::Failed, why.c_str()) && s->core) s->core->bump(&Stats::dependency_failed);
+            s->drop(Status::Failed, why.c_str(), &Stats::dependency_failed);
             return;
           }
           auto sh = wk.lock();
@@ -800,7 +840,7 @@ private:
           sp->core->release(sp->reserve); sp->core->bump(&Stats::completed);
           return Status::Ok;
         } catch (const std::exception &e) {
-          sp->set_error(e.what()); // never escapes run()
+          sp->set_error(e.what()); // noexcept: never escapes run()
         } catch (...) {
           sp->set_error("unknown exception");
         }

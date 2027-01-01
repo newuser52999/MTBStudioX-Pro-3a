@@ -37,6 +37,22 @@ probe 0 100000 after 2; probe 3 100000 sync 2
 for n in 30 40; do probe 0 "$n" sync 2 256 4096; done
 for n in 60 511 3000; do probe "0 3" "$n" sync 2 256 4096; done
 for n in 30 511 3000; do probe 0 "$n" after 2 256 4096; done
+step "independent-review reproducers (tests/review), each in its own process under a watchdog"
+rv() { # name pattern [args]
+  local n=$1 pat=$2; shift 2
+  g++-14 -std=c++20 -O2 -pthread -I"$here/include" "$here/tests/review/$n.cpp" -o "$out/rv_$n" 2> "$out/rv_$n.log" || { bad "review $n: build"; return; }
+  timeout 120 "$out/rv_$n" "$@" > "$out/rv_$n.out" 2>&1; local rc=$?
+  if [ $rc -eq 0 ] && tr '\n' ' ' < "$out/rv_$n.out" | grep -qE "$pat" && ! grep -q HANG "$out/rv_$n.out"; then echo "   ok $n: $(tr '\n' ' ' < "$out/rv_$n.out" | cut -c1-110)"
+  else bad "review $n rc=$rc: $(tr '\n' ' ' < "$out/rv_$n.out" | cut -c1-160)"; fi
+}
+rv r1_cycle_unreleased "O=wait_refused"
+rv r2_doublecount "r2a .*: ok .*r2b .*: ok +waits_refused=0"
+rv r3_waitfor_disabled "r3 wait_for: 1 \\(ok\\)"
+rv r5_falsefree "limited waiter -> (wait_refused|ok)"
+rv r6_depfailed_race "in 0/"
+rv r7_release_race "early=0 ran!=1:0 lost=0"
+rv r8_drain_depth "flat 100k chain in trampoline -> ok" 10000
+rv r9_oom "lost=0 bad_accounting=0"
 step "build must fail for C++17 (review D9: build errors were ignored)"
 if CXX=g++-14 STD=c++17 bash "$here/build.sh" "$out/c17" > "$out/c17.log" 2>&1; then bad "C++17 build returned 0"; else echo "   ok: non-zero"; fi
 step "ThreadSanitizer"

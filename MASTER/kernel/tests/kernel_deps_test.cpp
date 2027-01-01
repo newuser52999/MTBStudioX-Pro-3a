@@ -317,7 +317,21 @@ static void a3_stack_guard_counts_frame() {
   CHECK(before != SIZE_MAX && before > after + 400 * 1024);
 }
 
+// Final review (8bd89a0) D4: counters are updated before waiters wake.
+static void a4_dependency_failed_counted_before_wake() {
+  Kernel k(on(2));
+  int stale = 0;
+  for (int i = 0; i < 2000; ++i) {
+    auto a = k.submit(Priority::Interactive, []() -> int { throw std::runtime_error("x"); });
+    auto b = k.submit_after({a.dependency()}, Priority::Interactive, [] { return 1; });
+    b.wait();
+    stale += k.stats().dependency_failed != std::uint64_t(i + 1);
+  }
+  CHECK(stale == 0);
+}
+
 int main() {
+  a4_dependency_failed_counted_before_wake();
   a3_wait_does_not_run_unreleased(); a3_disabled_nested_after(); a3_stack_guard_counts_frame();
   a1_stack_measure();
   a1_chains_after(); a1_sync_limit_recoverable(); a1_error_propagation(); a1_cancel_deadline_shutdown();

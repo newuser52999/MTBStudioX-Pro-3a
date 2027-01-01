@@ -356,7 +356,7 @@ the timing loop (it read 0 ms). `accuracy.py` now fails any non-positive timing.
 
 ## 12. Kernel 1.1 (1 Jan 2027 work order, Part A)
 
-Base for this batch `99fbefde` → head in the PR. Cloud VM as above (Xeon 2 vCPU, g++ 14.2, clang 18.1.3). Unique checks per configuration: kernel_test 159, kernel_regression_test 58, kernel_oom_test 3, **kernel_deps_test 79 (new), kernel_deps_oom_test 3 (new)** = 302, each run on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan. Plus 30 isolated-process dependency-chain runs with a watchdog. The C++17 build must fail. One command: `bash MASTER/kernel/run_checks.sh`.
+Base for this batch `99fbefde` → head in the PR. Cloud VM as above (Xeon 2 vCPU, g++ 14.2, clang 18.1.3). Unique checks per configuration: kernel_test 159, kernel_regression_test 58, kernel_oom_test 3, **kernel_deps_test 80 (new), kernel_deps_oom_test 3 (new)** = 303, plus 8 review reproducers in their own processes, each run on g++-14 and clang 18 in C++20 and C++26, under TSan and under ASan/UBSan. Plus 30 isolated-process dependency-chain runs with a watchdog. The C++17 build must fail. One command: `bash MASTER/kernel/run_checks.sh`.
 
 History of the depth numbers, resolved against source: the help cap went 256 → 4096 → 512 and the sync-chain test went 3000 → 900 (hung) → 500. In 1.1 the cap stays 512 as a nesting bound only; stack safety is now measured in bytes; deep chains use `submit_after`.
 
@@ -366,11 +366,11 @@ History of the depth numbers, resolved against source: the help cap went 256 →
 |---|---|---|---|
 | 511 / 512 / 513 jobs, 1 or 2 workers | completes (nesting 509–512) | completes | completes (nesting 0) |
 | 900 / 3000 jobs | **blocks forever** (watchdog 124) | ends with a recoverable error (rc 3): `WaitRefused` → the waiting job Failed → its dependants Failed; jobs that ran keep their values | completes |
-| 100 000 jobs | — | recoverable error | completes in 152–212 ms |
+| 100 000 jobs | — | recoverable error (about 21 s with the 200 ms grace) | completes in 152–212 ms |
 | 256 KB stacks, 4 KB per job, 60 jobs | **crash** (SIGSEGV, 139) | recoverable error | completes |
 | 256 KB stacks, 30 / 40 jobs | 30 completes | completes | completes |
 
-What changed: `submit_after(deps, …)` queues a job only when every dependency has finished. No thread waits, release runs through a per-thread trampoline (no recursion), and a failed or cancelled dependency makes the dependant Failed without running. Cycles cannot be expressed. A synchronous `wait()` returns `Status::WaitRefused` instead of blocking where blocking could never finish: the job is unstarted, this worker may not help (nesting 512, or stack below a quarter of the thread's stack, 32–128 KB), and no other worker of that kernel is free; or a wait-for graph finds a cycle. Waits on worker threads block in 1 ms slices and keep helping, so a job released later is picked up. A waiting worker helps an unreleased job's dependencies, never the job itself.
+What changed: `submit_after(deps, …)` queues a job only when every dependency has finished. No thread waits, release runs through a per-thread trampoline (no recursion), and a failed or cancelled dependency makes the dependant Failed without running. Cycles cannot be expressed. A synchronous `wait()` returns `Status::WaitRefused` instead of blocking where blocking could never finish: the job is unstarted, this worker may not help (nesting 512, or stack below a quarter of the thread's stack, 32–128 KB), and nobody claims the job within 200 ms; or a wait-for graph finds a cycle. Waits on worker threads block in 1 ms slices and keep helping, so a job released later is picked up. A waiting worker helps an unreleased job's dependencies, never the job itself.
 
 **A2 Lifetime.** 99fbefde: destroying a kernel from its own worker, or from another kernel's worker while a peer waits back, aborted with `Resource deadlock avoided`. 1.1: worker state lives in a shared object owned by the workers, and `~Kernel` on any worker hands the threads to a reaper thread (a process-lifetime object, never a worker). Both cases complete. Checked too: repeated and simultaneous shutdown, throwing jobs, queued cancellation, both destruction orders with cross-kernel dependants, every ticket resolving, reservations back to 0, and thread count back to baseline + 1 (the reaper).
 
@@ -386,7 +386,18 @@ What changed: `submit_after(deps, …)` queues a job only when every dependency 
 | L2 | disabled kernel after shutdown ran dependants instead of cancelling them | closed state checked for every kernel | in `a3_disabled_nested_after` |
 | — | static destruction order (wait graph vs reaper) at exit | both are process-lifetime objects | by reasoning |
 
-**The fixes above have not yet had a further independent review; see the PR for that status.**
+**Final review of 8bd89a0** (a separate reviewer): the release gate held under race stress; the OOM sweep, drain and earlier patterns passed. It found 6 further defects, 5 of them reproduced. All are fixed, and the reviewer's reproducers now run in `run_checks.sh` from `tests/review/`:
+
+| # | Defect | Fix | Check |
+|---|---|---|---|
+| D1 HIGH | wait cycle through an unreleased dependant not detected → two workers deadlocked (introduced by C1) | the wait-for graph follows an unreleased job's pending dependencies; per-thread stack of nested waits | `review/r1_cycle_unreleased` (refused, no hang) |
+| D2 | the error-string allocation in `drop()` could throw after the claim → job lost under OOM | `set_error(const char*) noexcept`, string built inside the guard | `review/r9_oom` (1108 tickets: 0 lost, 0 bad accounting) |
+| D3 | `wait_for` on a disabled kernel inside a callback timed out (deferred release never ran) | `wait_for` drains this thread's deferred callbacks | `review/r3_waitfor_disabled` |
+| D4 | `dependency_failed` bumped after waiters woke (caused one `run_checks` failure) | extra counter bumped inside `drop()` before `finish()` | `a4_dependency_failed_counted_before_wake`, `review/r6` (0/20000 stale) |
+| D5 / D6 | "free worker" estimate double-counted the waiter (false refusal) or counted a worker that never frees up (permanent block) | estimate removed: at the help limit a waiter keeps helping for up to 200 ms (`limited_wait_grace`), then refuses recoverably | `review/r2_doublecount` (peer free after 100 ms: ok), `review/r5_falsefree` (refused, no hang) |
+| — | nested drains recursed without bound (crash at 10 000) | drains count toward the 512 nesting limit; past it, a wait on work only this thread could run is refused | `review/r8_drain_depth` (10 000: recoverable; flat 100 000 chain: ok) |
+
+Remaining by design and documented: polling `status()` from inside a trampoline callback does not run deferred work (use `wait()`/`wait_for()`). Synchronous nesting beyond 512 ends in `WaitRefused`; use `submit_after`. Worker waits poll every 1–8 ms (the reviewer measured about 4 % of one core for 16 blocked workers at 1 ms). **This last set of fixes has not had a further independent review (pending).**
 
 **A4 Performance (synthetic 120 Hz loop, 3 × 5 s, final code).** A hitch is a frame interval over 12.5 ms.
 
