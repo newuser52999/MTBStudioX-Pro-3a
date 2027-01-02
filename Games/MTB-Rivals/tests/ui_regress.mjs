@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core';
 // Path to the built game; set CHROME to your Chrome/Edge executable if needed.
 const GAME = new URL('../dist/index.html', import.meta.url).href;
-const br = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+let br = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 const errs = []; let fails = 0;
 const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
 // desktop: HP during a fight must not pause
@@ -80,6 +80,8 @@ await p.goto(GAME.replace(/\?.*$/, '') + '?capture#movie-brann-skitter-jade_step
 const lp = await p.evaluate(() => { const g = window.__game; for (let k = 0; k < 2000; k++) { g.__tickDt(0.016); const f = g.match.f[0]; if (Math.abs(f.x - f.px) > 1 && g.view.alpha > 0.2 && g.view.alpha < 0.8) { const mx = g.view.models[0].group.position.x / 0.01; return { px: f.px, x: f.x, mx, a: g.view.alpha }; } } return null; });
 ok(lp && Math.abs(lp.mx - (lp.px + (lp.x - lp.px) * lp.a)) < 0.01, 'fighter drawn between sim ticks: ' + JSON.stringify(lp));
 await p.close();
+// the software GPU used in tests slows down after many pages, so start a fresh browser here
+await br.close(); br = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 // review 8: a resolution that killed the tab before it drew is undone on the next start
 p = await br.newPage({ viewport: { width: 1280, height: 720 } });
 await p.goto(GAME, { waitUntil: 'domcontentloaded', timeout: 120000 }); await p.waitForFunction(() => window.__game, null, { timeout: 60000 });

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "node tools/fighters.mjs build && vite build",
-    "test": "node tools/fighters.mjs check && node tests/core.test.js && node tests/view.test.js && node tests/resolution.test.js && node tests/fighters.test.js",
+    "test": "node tools/fighters.mjs check && node tests/core.test.js && node tests/view.test.js && node tests/resolution.test.js && node tests/fighters.test.js && node tests/pacer.test.js",
     "fighters": "node tools/fighters.mjs build"
   },
   "keywords": [],

@@ -8,6 +8,7 @@ import { CpuPlayer } from './core/ai.js';
 import { GameView } from './render/view.js';
 import { Audio } from './audio/audio.js';
 import { Controls } from './ui/controls.js';
+import { makePacer } from './ui/pacer.js';
 import { Hud } from './ui/hud.js';
 
 const app = document.getElementById('app');
@@ -306,12 +307,14 @@ function pause() {
 // Frame rate: 60 Hz lowest, 120 Hz default, up to 500 Hz or MAX (whatever the display refreshes at).
 // The browser can never draw faster than the monitor; the cap only holds frames back.
 export const FRAME_RATES = [60, 120, 144, 165, 240, 360, 500, 0]; // 0 = MAX
-let measured = 0, mCount = 0, mStart = 0;
+let measured = 0, mCount = 0, mStart = -1;
+const pace = makePacer();
 function loop(now) {
   requestAnimationFrame(loop);
   const cap = opts.fps || 0;
-  if (cap && now - last < 1000 / cap - 1.2) return; // hold this display refresh, the cap is lower
+  if (!pace(now, cap)) return; // hold this display refresh, the cap is lower
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (mStart < 0) mStart = now;
   if (++mCount >= 30) { measured = Math.round((mCount * 1000) / (now - mStart)); mCount = 0; mStart = now; }
   tick(dt);
 }

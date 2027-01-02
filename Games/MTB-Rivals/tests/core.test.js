@@ -22,8 +22,8 @@ const run = (m, n, i0 = N, i1 = N) => { for (let k = 0; k < n; k++) m.step([type
 function place(m, x0, x1) { m.f[0].x = x0; m.f[1].x = x1; m.face(); }
 
 test('roster: 40 unique fighters, valid specials, no clashing inputs', () => {
-  check(ROSTER.length === 40, 'roster size ' + ROSTER.length);
-  check(new Set(ROSTER.map((r) => r.id)).size === 40 && new Set(ROSTER.map((r) => r.name)).size === 40, 'unique ids and names');
+  check(ROSTER.length >= 40, 'roster size ' + ROSTER.length); // 40 built in; more can be added as files
+  check(new Set(ROSTER.map((r) => r.id)).size === ROSTER.length && new Set(ROSTER.map((r) => r.name)).size === ROSTER.length, 'unique ids and names');
   for (const r of ROSTER) {
     const d = buildFighterData(r);
     const keys = d.specials.map((s) => (s.air ? 'air:' : '') + s.in[0].join(',') + '+' + s.in[1]);
