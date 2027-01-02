@@ -12,7 +12,7 @@ for (const k of ['Enter', 'ArrowDown', 'Enter', 'Enter', 'Enter', 'Enter']) { aw
 await p.waitForTimeout(3000);
 for (let i = 0; i < 3; i++) { await p.keyboard.press('KeyI'); await p.waitForTimeout(300); }
 ok(!(await p.evaluate(() => !!document.querySelector('.logo')?.textContent.includes('PAUSED'))), 'High Punch does not pause');
-// art regression: a crouching model keeps both ankles above the floor (posed directly, every fighter)
+// art regression: a crouching model keeps both ankles above the floor (posed directly; checks both fighters in the current match)
 const feet = await p.evaluate(() => {
   const v = window.__game.view, out = [];
   for (const m of v.models) { for (let i = 0; i < 40; i++) m.update({ state: 'crouch', t: 0, x: 0, y: 0, vx: 0, facing: 1, invuln: 0, meter: 0 }, 0.016); m.group.updateMatrixWorld(true); out.push(...[m.j.footR, m.j.footL].map((j) => j.matrixWorld.elements[13])); }
