@@ -15,11 +15,11 @@ const F = (id, name, arch, title, look, specials) => ({ id, name, arch, title, l
 const L = (h, build, skin, c1, c2, glow, features) => ({ h, build, skin, c1, c2, glow, features });
 
 export const ROSTER = [
-  F('vyre', 'VYRE', 'mystic', 'Storm Lancer', L(1.02, 'athletic', 0xc8a486, 0x1d2b4a, 0x9fb7d8, 0x66aaff, ['shoulderPods', 'glowEyes', 'armor', 'longHair']),
+  F('vyre', 'VYRE', 'mystic', 'Storm Lancer', L(1.02, 'athletic', 0xc8a486, 0x1d2b4a, 0x9fb7d8, 0x66aaff, ['shoulderPods', 'glowEyes', 'armor', 'longHair', 'circuitry', 'palmEmitter']),
     [['spear', { color: 0x77bbff }], ['missiles', { count: 8 }], ['teleport'], ['rising']]),
-  F('brann', 'BRANN', 'brute', 'Highland Axe', L(1.08, 'heavy', 0xd9a77f, 0x2f5d3a, 0x8a1c1c, 0xffcc66, ['kilt', 'axe', 'beard', 'longHair']),
+  F('brann', 'BRANN', 'brute', 'Highland Axe', L(1.08, 'heavy', 0xd9a77f, 0x2f5d3a, 0x8a1c1c, 0xffcc66, ['kilt', 'axe', 'beard', 'longHair', 'furCloak', 'sporran']),
     [['axeToss'], ['dashStrike', { vx: 16 }], ['groundPound'], ['grab']]),
-  F('skitter', 'SKITTER', 'ninja', 'Hive Stalker', L(0.98, 'slim', 0x3a4a2a, 0x2a3320, 0xb7d94a, 0xbfff3a, ['spiderLegs', 'glowEyes', 'claws', 'mask']),
+  F('skitter', 'SKITTER', 'ninja', 'Hive Stalker', L(0.98, 'slim', 0x3a4a2a, 0x2a3320, 0xb7d94a, 0xbfff3a, ['spiderLegs', 'glowEyes', 'claws', 'insectHead', 'abdomen', 'chitin']),
     [['legStorm'], ['lowBolt', { color: 0xb7ff44 }], ['diveKick'], ['teleport', { strike: false }]]),
   F('kaida', 'KAIDA', 'ninja', 'Moon Blade', L(0.97, 'slim', 0xe8c3a0, 0x2a1838, 0xd8d0f0, 0xcc88ff, ['hood', 'sword', 'cape']),
     [['bolt', { color: 0xcc88ff }], ['slide'], ['teleport'], ['diveKick']]),
@@ -37,7 +37,7 @@ export const ROSTER = [
     [['teleport'], ['freeze', { color: 0x9955ff }], ['slide'], ['spin', { hits: 6 }]]),
   F('orrin', 'ORRIN', 'mystic', 'Ember Sage', L(1.04, 'athletic', 0xc09070, 0x6a1a10, 0xf0b040, 0xff7722, ['beard', 'staff', 'cape']),
     [['bolt', { color: 0xff7722, dmg: 100 }], ['lowBolt', { color: 0xffaa22 }], ['rising'], ['counter']]),
-  F('zell', 'ZELL', 'striker', 'Circuit Fist', L(1.0, 'athletic', 0xa0a8b0, 0x303844, 0x22e0a0, 0x22ffaa, ['robotic', 'glowEyes', 'helmet']),
+  F('zell', 'ZELL', 'striker', 'Circuit Fist', L(1.0, 'athletic', 0xa0a8b0, 0x303844, 0x22e0a0, 0x22ffaa, ['robotic', 'glowEyes', 'helmet', 'circuitry']),
     [['missiles', { count: 4, color: 0x22ffaa }], ['dashStrike'], ['rising'], ['freeze', { color: 0x22ffaa }]]),
   F('maera', 'MAERA', 'grappler', 'Serpent Queen', L(1.01, 'athletic', 0xcfa07a, 0x21432b, 0xd4af37, 0x77ff55, ['tail', 'longHair', 'armor']),
     [['grab'], ['slide', { vx: 17 }], ['lowBolt', { color: 0x77ff55 }], ['spin']]),

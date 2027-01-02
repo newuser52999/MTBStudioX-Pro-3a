@@ -129,8 +129,8 @@ export class GameView {
     for (const d of list) {
       const m = new FighterModel(d);
       const rim = new THREE.DirectionalLight(d.look.glow, 3); rim.position.set(-3, 2, -3); scene.add(rim);
-      m.update({ state: 'idle', t: 0, x: 0, y: 0, vx: 0, facing: 1, invuln: 0 }, 0.016);
-      for (let i = 0; i < 20; i++) m.update({ state: 'idle', t: 0, x: 0, y: 0, vx: 0, facing: 1, invuln: 0 }, 0.016);
+      m.update({ state: 'portrait', t: 0, x: 0, y: 0, vx: 0, facing: 1, invuln: 0 }, 0.016);
+      for (let i = 0; i < 20; i++) m.update({ state: 'portrait', t: 0, x: 0, y: 0, vx: 0, facing: 1, invuln: 0 }, 0.016);
       m.group.rotation.y = -0.6;
       scene.add(m.group);
       const hy = 1.55 * d.look.h;

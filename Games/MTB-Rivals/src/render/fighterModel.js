@@ -1,6 +1,7 @@
 // Procedural 3D fighter: a jointed body built from the roster "look", plus features
 // (kilt, axe, spider legs, missile pods...). Poses are blended per state and move phase.
 import * as THREE from 'three';
+import { shapedLimb, shapedTorso, fist, face, skinMaterial, clothMaterial, metalMaterial } from './anatomy.js';
 
 const U = 0.01; // world units (cm) -> metres
 const LEAN = new Set(['root', 'hips', 'spine', 'chest', 'neck', 'head']);
@@ -30,10 +31,10 @@ export class FighterModel {
   constructor(data, opts = {}) {
     const L = data.look, h = L.h, build = L.build === 'heavy' ? 1.25 : L.build === 'slim' ? 0.88 : 1;
     this.data = data; this.h = h; this.group = new THREE.Group();
-    const skin = mat(L.skin, { r: 0.6 });
+    const skin = skinMaterial(L.skin);
     const robotic = L.features.includes('robotic');
-    const c1 = mat(L.c1, { r: robotic ? 0.3 : 0.7, m: robotic ? 0.7 : 0.05 });
-    const c2 = mat(L.c2, { r: 0.4, m: L.features.includes('armor') ? 0.75 : 0.15 });
+    const c1 = robotic ? metalMaterial(L.c1) : clothMaterial(L.c1);
+    const c2 = L.features.includes('armor') || robotic ? metalMaterial(L.c2) : clothMaterial(L.c2, { r: 0.6 });
     const glow = mat(L.glow, { e: L.glow, ei: 2.2 });
     this.glowMat = glow;
     const S = h; // overall scale
@@ -43,41 +44,46 @@ export class FighterModel {
     const hips = J('hips', root, 0, 0, 0);
     { const hm = new THREE.Mesh(new THREE.SphereGeometry(0.15 * build, 16, 12), c1); hm.scale.set(1.15, 0.8, 0.8); hips.add(hm); }
     const spine = J('spine', hips, 0, 0.08 * S, 0);
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.15 * build, 0.3 * S, 8, 16), robotic ? c2 : c1);
-    torso.position.y = 0.2 * S; torso.scale.set(1.15, 1, 0.75); torso.castShadow = true; spine.add(torso);
+    const torso = shapedTorso(0.5 * S, 0.17 * build, robotic ? c2 : c1, build);
+    torso.position.y = -0.06 * S; spine.add(torso);
     const chest = J('chest', spine, 0, 0.36 * S, 0);
     const pecs = new THREE.Mesh(new THREE.SphereGeometry(0.19 * build, 16, 12), robotic ? c2 : c1);
-    pecs.scale.set(1.2, 0.75, 0.7); pecs.castShadow = true; chest.add(pecs);
+    pecs.scale.set(1.05, 0.55, 0.62); pecs.position.set(0.03, -0.02, 0); pecs.castShadow = true; chest.add(pecs);
     const neck = J('neck', chest, 0, 0.14 * S, 0);
     { const nm = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 0.1, 10), skin); nm.position.y = 0.03; neck.add(nm); }
     const head = J('head', neck, 0, 0.13 * S, 0);
     const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.105, 24, 18), L.features.includes('mask') || robotic ? c2 : skin);
     headMesh.scale.set(0.9, 1.08, 0.98); headMesh.castShadow = true; head.add(headMesh);
+    if (!L.features.includes('mask') && !robotic && !L.features.includes('insectHead')) face(head, skin, { brow: mat(0x2a1a10, { r: 0.9 }), mouth: mat(0x3a1a18, { r: 0.8 }) });
     this.headGroup = head;
     // face direction is +x; eyes
     const eyeMat = L.features.includes('glowEyes') ? glow : mat(0x111111, { r: 0.2 });
-    for (const z of [-0.035, 0.035]) { const e = new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 6), eyeMat); e.position.set(0.085, 0.02, z); head.add(e); }
+    const sclera = L.features.includes('glowEyes') ? null : new THREE.MeshStandardMaterial({ color: 0xf2efe8, roughness: 0.3 });
+    for (const z of [-0.036, 0.036]) {
+      if (sclera) { const w = new THREE.Mesh(new THREE.SphereGeometry(0.016, 10, 8), sclera); w.scale.set(0.5, 0.75, 1); w.position.set(0.089, 0.022, z); head.add(w); }
+      const e = new THREE.Mesh(new THREE.SphereGeometry(sclera ? 0.008 : 0.014, 8, 6), eyeMat); e.position.set(sclera ? 0.095 : 0.085, 0.022, z); head.add(e);
+    }
     // arms
     for (const s of [1, -1]) {
       const side = s > 0 ? 'R' : 'L'; // R = near camera side (+z)
       const sh = J('shoulder' + side, chest, 0, 0.05, 0.23 * s * build);
-      sh.add(Object.assign(new THREE.Mesh(new THREE.SphereGeometry(0.075 * build, 12, 10), L.features.includes('armor') ? c2 : c1), { castShadow: true }));
-      sh.add(limb(0.3 * S, 0.055 * build, L.features.includes('armor') ? c1 : skin));
+      sh.add(Object.assign(new THREE.Mesh(new THREE.SphereGeometry(0.06 * build, 12, 10), L.features.includes('armor') ? c2 : c1), { castShadow: true }));
+      sh.add(shapedLimb(0.3 * S, 0.055 * build, L.features.includes('armor') ? c1 : skin, 1.2, 0.78, 0.22));
       const el = J('elbow' + side, sh, 0, -0.3 * S, 0);
-      el.add(limb(0.27 * S, 0.048 * build, skin));
+      el.add(shapedLimb(0.27 * S, 0.05 * build, skin, 1.1, 0.62, 0.15));
       const hand = J('hand' + side, el, 0, -0.28 * S, 0);
-      { const hm = new THREE.Mesh(new THREE.SphereGeometry(0.05 * build, 10, 8), L.features.includes('robotic') ? c2 : skin); hm.scale.set(1, 1.2, 0.8); hand.add(hm); }
-      if (L.features.includes('claws')) for (let i = 0; i < 3; i++) { const c = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.09, 6), mat(0xeeeeee, { m: 0.6, r: 0.3 })); c.position.set(0.02, -0.07, (i - 1) * 0.02); c.rotation.z = Math.PI; hand.add(c); }
+      hand.add(fist(L.features.includes('robotic') ? c2 : skin, build));
+      if (L.features.includes('claws')) for (let i = 0; i < 3; i++) { const c = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.13, 6), mat(0xeeeeee, { m: 0.6, r: 0.3 })); c.position.set(0.06, -0.08, (i - 1) * 0.022); c.rotation.set(0, 0, -Math.PI / 2); hand.add(c); continue; c.rotation.z = Math.PI; hand.add(c); }
     }
     // legs
     for (const s of [1, -1]) {
       const side = s > 0 ? 'R' : 'L';
       const th = J('thigh' + side, hips, 0, -0.04, 0.1 * s * build);
-      th.add(limb(0.44 * S, 0.075 * build, L.features.includes('kilt') ? skin : c1));
+      th.add(shapedLimb(0.44 * S, 0.075 * build, L.features.includes('kilt') ? skin : c1, 1.25, 0.72, 0.18));
       const kn = J('knee' + side, th, 0, -0.44 * S, 0);
-      kn.add(limb(0.42 * S, 0.06 * build, L.features.includes('kilt') ? skin : c1));
+      kn.add(shapedLimb(0.42 * S, 0.062 * build, L.features.includes('kilt') ? skin : c1, 1.0, 0.58, 0.28));
       const ft = J('foot' + side, kn, 0, -0.43 * S, 0);
-      const boot = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.08, 0.1), c2); boot.position.set(0.04, -0.03, 0); boot.castShadow = true; ft.add(boot);
+      const boot = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.12, 4, 10).rotateZ(Math.PI / 2), c2); boot.scale.set(1, 0.85, 1.1); boot.position.set(0.045, -0.035, 0); boot.castShadow = true; ft.add(boot);
     }
     this.addFeatures(L, { skin, c1, c2, glow, build, S });
     if (opts.bigHead) this.headGroup.scale.setScalar(1.8);
@@ -88,6 +94,40 @@ export class FighterModel {
   addFeatures(L, { skin, c1, c2, glow, build, S }) {
     const f = new Set(L.features), j = this.j;
     const add = (parent, mesh, x = 0, y = 0, z = 0) => { mesh.position.set(x, y, z); mesh.castShadow = true; parent.add(mesh); return mesh; };
+    if (f.has('circuitry')) {
+      for (const z of [-0.07, 0, 0.07]) add(j.spine, new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.34 * S, 0.006), glow), 0.15 * build, 0.2 * S, z);
+      add(j.spine, new THREE.Mesh(new THREE.TorusGeometry(0.16 * build, 0.005, 6, 32), glow), 0, 0.33 * S, 0).rotation.x = Math.PI / 2;
+      for (const sd of ['R', 'L']) add(j['shoulder' + sd], new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.24 * S, 0.006), glow), 0.055, -0.15 * S, 0);
+    }
+    if (f.has('palmEmitter')) {
+      const ring = add(j.handR, new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.007, 8, 20), glow), 0.045, -0.05, 0); ring.rotation.y = Math.PI / 2;
+      add(j.handR, new THREE.Mesh(new THREE.CircleGeometry(0.024, 16).rotateY(Math.PI / 2), glow), 0.05, -0.05, 0);
+    }
+    if (f.has('furCloak')) {
+      const fur = clothMaterial(0x5a4030, { r: 1 });
+      for (let i = 0; i < 18; i++) { const a = (i / 18) * Math.PI * 2; const c = add(j.chest, new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.16, 6), fur), Math.cos(a) * 0.2 * build, 0.07, Math.sin(a) * 0.26 * build); c.rotation.set(Math.sin(a) * 0.7, 0, -Math.cos(a) * 0.7 + Math.PI); }
+    }
+    if (f.has('sporran')) {
+      add(j.hips, new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.11, 0.09), clothMaterial(0x3a2a1a, { r: 0.7 })), 0.19 * build, -0.08, 0);
+      for (const z of [-0.025, 0, 0.025]) add(j.hips, new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.07, 6), metalMaterial(0xd8c070)), 0.2 * build, -0.16, z);
+      add(j.hips, new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.045, 0.06), metalMaterial(0xd8c070)), 0.21 * build, 0.03, 0);
+    }
+    if (f.has('insectHead')) {
+      const shell = metalMaterial(L.c2, { r: 0.25 });
+      for (const sd of [1, -1]) {
+        add(j.head, new THREE.Mesh(new THREE.SphereGeometry(0.045, 16, 12), new THREE.MeshPhysicalMaterial({ color: 0x101a08, roughness: 0.1, clearcoat: 1, emissive: L.glow, emissiveIntensity: 0.25 })), 0.065, 0.02, 0.055 * sd);
+        const md = add(j.head, new THREE.Mesh(new THREE.ConeGeometry(0.014, 0.08, 6), shell), 0.09, -0.08, 0.03 * sd); md.rotation.set(0.5 * sd, 0, -2.2);
+        const an = add(j.head, new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.004, 0.22, 5), shell), 0.04, 0.18, 0.03 * sd); an.rotation.set(0.35 * sd, 0, -0.5);
+      }
+    }
+    if (f.has('abdomen')) {
+      let p = j.hips; this.abdomen = [];
+      for (let i = 0; i < 4; i++) { const g = new THREE.Group(); g.position.set(i ? -0.07 : -0.12, i ? -0.03 : 0, 0); p.add(g); const seg = new THREE.Mesh(new THREE.SphereGeometry(0.1 - i * 0.015, 14, 10), metalMaterial(i % 2 ? L.c1 : L.c2, { r: 0.3 })); seg.scale.set(0.8, 0.7, 0.9); seg.castShadow = true; g.add(seg); this.abdomen.push(g); p = g; }
+    }
+    if (f.has('chitin')) {
+      const plate = metalMaterial(L.c2, { r: 0.28 });
+      for (let i = 0; i < 3; i++) { const pl = add(j.spine, new THREE.Mesh(new THREE.SphereGeometry(0.15 * build, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2), plate), 0.02, 0.08 + i * 0.13 * S, 0); pl.scale.set(1.05, 0.35, 0.75); pl.rotation.z = -Math.PI / 2; }
+    }
     if (f.has('kilt')) {
       const k = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * build, 0.3 * build, 0.34 * S, 20, 1, true), new THREE.MeshStandardMaterial({ map: plaidTexture(L.c1, L.c2), side: THREE.DoubleSide, roughness: 0.9 }));
       add(j.hips, k, 0, -0.14 * S, 0);
@@ -100,7 +140,7 @@ export class FighterModel {
       axe.add(Object.assign(new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.02, 0.75, 8), mat(0x5a3a1a)), { castShadow: true }));
       const blade = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.02, 20, 1, false, 0, Math.PI), mat(0xcfd6dc, { m: 0.9, r: 0.25 }));
       blade.rotation.x = Math.PI / 2; blade.position.set(0.02, -0.3, 0); axe.add(blade);
-      axe.position.set(0.02, -0.02, 0); axe.rotation.z = Math.PI / 2;
+      axe.position.set(0.0, 0.02, 0.03); axe.rotation.z = Math.PI; // rests along the forearm, clear of the face
       j.handR.add(axe); this.weapon = axe;
     }
     if (f.has('sword')) {
@@ -137,8 +177,9 @@ export class FighterModel {
     if (f.has('helmet')) { const hm = new THREE.Mesh(new THREE.SphereGeometry(0.118, 20, 12, 0, Math.PI * 2, 0, Math.PI / 1.8), c2); hm.position.y = 0.01; this.j.head.add(hm); }
     if (f.has('hood')) { const hd = new THREE.Mesh(new THREE.SphereGeometry(0.13, 20, 14, Math.PI * 0.15, Math.PI * 1.7), c1); hd.material = hd.material.clone(); hd.material.side = THREE.DoubleSide; hd.rotation.y = Math.PI; hd.position.set(-0.01, 0.01, 0); this.j.head.add(hd); }
     if (f.has('mask')) { const mk = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.06, 0.15), c2); mk.position.set(0.085, -0.04, 0); this.j.head.add(mk); }
-    if (f.has('longHair')) { const hr = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.42, 12), mat(0x2a1a10, { r: 0.8 })); hr.position.set(-0.07, -0.12, 0); hr.rotation.z = -0.25; this.j.head.add(hr); this.hair = hr; }
-    if (f.has('beard')) { const bd = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.14, 10), mat(0x4a2a14, { r: 0.9 })); bd.position.set(0.06, -0.1, 0); bd.rotation.z = Math.PI + 0.3; this.j.head.add(bd); }
+    if (f.has('longHair')) { const hr = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.5, 14), clothMaterial(0x2a1a10, { r: 0.9 })); hr.position.set(-0.08, -0.12, 0); hr.rotation.z = -0.3;
+      add(this.j.head, new THREE.Mesh(new THREE.SphereGeometry(0.112, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2.2), clothMaterial(0x2a1a10, { r: 0.9 })), -0.01, 0.015, 0); this.j.head.add(hr); this.hair = hr; }
+    if (f.has('beard')) { const bd = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.22, 12), clothMaterial(0x4a2a14, { r: 0.95 })); bd.position.set(0.07, -0.13, 0); bd.rotation.z = Math.PI + 0.35; this.j.head.add(bd); }
     if (f.has('cape') || f.has('wings')) {
       const shape = f.has('wings') ? new THREE.PlaneGeometry(0.8, 0.6, 6, 4) : new THREE.PlaneGeometry(0.5, 1.0, 6, 8);
       const cm = new THREE.Mesh(shape, new THREE.MeshStandardMaterial({ color: f.has('wings') ? L.glow : L.c1, side: THREE.DoubleSide, roughness: 0.8, transparent: f.has('wings'), opacity: f.has('wings') ? 0.55 : 1, emissive: f.has('wings') ? L.glow : 0, emissiveIntensity: 0.4 }));
@@ -149,7 +190,7 @@ export class FighterModel {
       for (let i = 0; i < 6; i++) { const g = new THREE.Group(); g.position.set(-0.08, i ? -0.09 : -0.05, 0); p.add(g); g.add(Object.assign(new THREE.Mesh(new THREE.SphereGeometry(0.05 - i * 0.006, 8, 6), this.j.hips.children[0].material), { castShadow: true })); this.tail.push(g); p = g; }
     }
     if (f.has('crystal')) { const c = new THREE.Mesh(new THREE.OctahedronGeometry(0.08), glow); c.position.set(0, 0.32, 0); this.j.head.add(c); this.crystal = c; }
-    if (f.has('chains')) for (let i = 0; i < 6; i++) { const t = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.008, 6, 12), mat(0x999999, { m: 0.9, r: 0.3 })); t.position.set(0.12, 0.3 - i * 0.07, (i % 2 ? 1 : -1) * 0.03); t.rotation.y = i % 2 ? Math.PI / 2 : 0; this.j.spine.add(t); }
+    if (f.has('chains')) for (let i = 0; i < 6; i++) { const t = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.008, 6, 12), mat(0x999999, { m: 0.9, r: 0.3 })); t.position.set(0.19 * build, 0.3 - i * 0.07, (i % 2 ? 1 : -1) * 0.03); t.rotation.y = i % 2 ? Math.PI / 2 : 0; this.j.spine.add(t); }
     if (f.has('armor')) for (const s of [1, -1]) { const a = new THREE.Mesh(new THREE.SphereGeometry(0.1 * build, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), c2); a.position.set(0, 0.03, 0); this.j['shoulder' + (s > 0 ? 'R' : 'L')].add(a); }
   }
 
@@ -177,8 +218,8 @@ export class FighterModel {
       this.rootY = -0.03 + Math.abs(Math.cos(time * sp)) * 0.03;
     }
     if (st === 'crouch' || st === 'crouchBlock' || (mv && mv.crouch && (st === 'attack'))) {
-      set('thighR', 0, 0, 1.5); set('kneeR', 0, 0, -2.2); set('thighL', 0, 0, 0.9); set('kneeL', 0, 0, -1.9); set('footR', 0, 0, 0.7); set('footL', 0, 0, 1.0);
-      set('spine', 0, 0, 0.35); this.rootY = -0.42 * this.h;
+      set('thighR', 0, 0, 1.35); set('kneeR', 0, 0, -2.0); set('thighL', 0, 0, 0.75); set('kneeL', 0, 0, -1.7); set('footR', 0, 0, 0.65); set('footL', 0, 0, 0.95);
+      set('spine', 0, 0, 0.35); this.rootY = -0.3 * this.h; // feet stay on the floor with the fuller legs
     }
     if (st === 'block' || st === 'crouchBlock' || st === 'blockstun') {
       set('shoulderR', -0.3, 0, 1.7); set('elbowR', 0, 0, 2.5); set('shoulderL', 0.3, 0, 1.5); set('elbowL', 0, 0, 2.5); set('neck', 0, 0, 0.35); set('chest', 0, -0.1, 0.1);
@@ -193,6 +234,7 @@ export class FighterModel {
     if (st === 'knockdown' || st === 'finaleVictim' && this.time % 1 > 2) { set('root', 0, 0, -1.55); set('spine', 0, 0, -0.1); set('shoulderR', 0, 0, -2.6); set('shoulderL', 0, 0, -2.4); set('thighR', 0, 0, 0.2); set('kneeR', 0, 0, -0.4); this.rootY = -0.82 * this.h; }
     if (st === 'getup') { const w = f.t / 22; set('root', 0, 0, -1.55 * (1 - w)); set('thighR', 0, 0, 1.4 * (1 - w)); set('kneeR', 0, 0, -2 * (1 - w)); this.rootY = -0.82 * this.h * (1 - w); }
     if (st === 'dizzy' || st === 'finaleVictim') { set('spine', Math.sin(time * 2.5) * 0.25, 0, -0.2); set('neck', Math.sin(time * 3) * 0.4, 0, 0.3); set('shoulderR', 0, 0, 0.1); set('shoulderL', 0, 0, 0.1); set('elbowR', 0, 0, 0.3); set('elbowL', 0, 0, 0.3); }
+    if (st === 'portrait') { set('shoulderR', -0.15, 0, 0.5); set('elbowR', 0, 0, 1.4); set('shoulderL', 0.15, 0, 0.35); set('elbowL', 0, 0, 1.5); set('head', 0, -0.25, 0.05); }
     if (st === 'victory') { set('shoulderR', -0.3, 0, 2.9); set('elbowR', 0, 0, 0.4); set('chest', 0, 0.1, -0.1); set('head', 0, -0.3, -0.2); }
     if (st === 'finale') { const w = Math.min(1, f.t / 40); set('shoulderR', -0.2, 0, 2.6 * w); set('shoulderL', 0.2, 0, 2.6 * w); set('elbowR', 0, 0, 0.2); set('elbowL', 0, 0, 0.2); set('spine', 0, 0, -0.2 * w); }
     if (st === 'thrown') set('root', 0, 0, -1);
@@ -222,7 +264,7 @@ export class FighterModel {
         default: break;
       }
       over(A, Math.max(0, Math.min(1, k)));
-      if (mv.crouch) this.rootY = -0.42 * this.h;
+      if (mv.crouch) this.rootY = -0.3 * this.h;
       if (mv.anim === 'slide' || mv.anim === 'legStorm') this.rootY = -0.6 * this.h;
     }
     return P;
@@ -246,6 +288,7 @@ export class FighterModel {
     this.group.rotation.y += (yaw - this.group.rotation.y) * 0.35;
     this.group.position.set(f.x * U, f.y * U, 0);
     if (this.spider) for (const l of this.spider) { l.knee.rotation.z = -1.4 + l.i * 0.15 + Math.sin(this.time * 6 + l.i + (l.s > 0 ? 0 : 1.5)) * 0.18; }
+    if (this.abdomen) this.abdomen.forEach((g, i) => { g.rotation.z = Math.sin(this.time * 2.2 + i) * 0.12 + 0.12; });
     if (this.tail) this.tail.forEach((g, i) => { g.rotation.z = Math.sin(this.time * 3 + i * 0.6) * 0.25 - 0.15; });
     if (this.cape) this.cape.rotation.z = Math.sin(this.time * 2) * 0.08 - Math.min(0.6, Math.abs(f.vx) * 0.05);
     if (this.crystal) { this.crystal.rotation.y += dt * 2; this.crystal.position.y = 0.32 + Math.sin(this.time * 2) * 0.03; }
