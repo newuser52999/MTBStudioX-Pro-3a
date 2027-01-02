@@ -1,0 +1,37 @@
+{
+  "id": "gorm",
+  "name": "GORM",
+  "title": "Mountain Tusk",
+  "archetype": "brute",
+  "order": 9,
+  "look": {
+    "height": 1.18,
+    "build": "heavy",
+    "skin": "#6e7a5a",
+    "main": "#4a3520",
+    "accent": "#cfc6a0",
+    "glow": "#aaff88",
+    "features": [
+      "horns",
+      "tail",
+      "claws"
+    ]
+  },
+  "specials": [
+    {
+      "move": "groundPound",
+      "dmg": 95
+    },
+    {
+      "move": "grab"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 13,
+      "dmg": 120
+    },
+    {
+      "move": "counter"
+    }
+  ]
+}

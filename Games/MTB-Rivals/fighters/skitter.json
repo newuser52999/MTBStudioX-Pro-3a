@@ -1,0 +1,39 @@
+{
+  "id": "skitter",
+  "name": "SKITTER",
+  "title": "Hive Stalker",
+  "archetype": "ninja",
+  "order": 3,
+  "look": {
+    "height": 0.98,
+    "build": "slim",
+    "skin": "#3a4a2a",
+    "main": "#2a3320",
+    "accent": "#b7d94a",
+    "glow": "#bfff3a",
+    "features": [
+      "spiderLegs",
+      "glowEyes",
+      "claws",
+      "insectHead",
+      "abdomen",
+      "chitin"
+    ]
+  },
+  "specials": [
+    {
+      "move": "legStorm"
+    },
+    {
+      "move": "lowBolt",
+      "color": "#b7ff44"
+    },
+    {
+      "move": "diveKick"
+    },
+    {
+      "move": "teleport",
+      "strike": false
+    }
+  ]
+}

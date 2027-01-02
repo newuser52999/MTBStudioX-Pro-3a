@@ -1,0 +1,40 @@
+{
+  "id": "omen",
+  "name": "OMEN",
+  "title": "Last Eclipse",
+  "archetype": "brute",
+  "order": 40,
+  "look": {
+    "height": 1.19,
+    "build": "heavy",
+    "skin": "#3a3a44",
+    "main": "#0a0a10",
+    "accent": "#5a1a7a",
+    "glow": "#cc44ff",
+    "features": [
+      "horns",
+      "wings",
+      "glowEyes",
+      "armor"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#cc44ff",
+      "dmg": 120,
+      "speed": 8
+    },
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "groundPound",
+      "color": "#cc44ff"
+    },
+    {
+      "move": "grab",
+      "dmg": 200
+    }
+  ]
+}

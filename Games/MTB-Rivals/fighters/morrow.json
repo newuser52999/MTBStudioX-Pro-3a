@@ -1,0 +1,36 @@
+{
+  "id": "morrow",
+  "name": "MORROW",
+  "title": "Grave Bell",
+  "archetype": "mystic",
+  "order": 23,
+  "look": {
+    "height": 1.05,
+    "build": "slim",
+    "skin": "#b0b8a8",
+    "main": "#1a1a22",
+    "accent": "#6a6a7a",
+    "glow": "#99ffcc",
+    "features": [
+      "hood",
+      "chains",
+      "glowEyes"
+    ]
+  },
+  "specials": [
+    {
+      "move": "freeze",
+      "color": "#99ffcc"
+    },
+    {
+      "move": "lowBolt",
+      "color": "#99ffcc"
+    },
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "counter"
+    }
+  ]
+}

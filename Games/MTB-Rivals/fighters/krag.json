@@ -1,0 +1,36 @@
+{
+  "id": "krag",
+  "name": "KRAG",
+  "title": "Bone Breaker",
+  "archetype": "brute",
+  "order": 16,
+  "look": {
+    "height": 1.2,
+    "build": "heavy",
+    "skin": "#8a6a50",
+    "main": "#3a2a1a",
+    "accent": "#9a9a9a",
+    "glow": "#ff3322",
+    "features": [
+      "bald",
+      "chains",
+      "claws"
+    ]
+  },
+  "specials": [
+    {
+      "move": "grab",
+      "dmg": 220
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "counter"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 12
+    }
+  ]
+}

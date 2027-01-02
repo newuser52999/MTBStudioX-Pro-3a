@@ -1,0 +1,37 @@
+{
+  "id": "orrin",
+  "name": "ORRIN",
+  "title": "Ember Sage",
+  "archetype": "mystic",
+  "order": 11,
+  "look": {
+    "height": 1.04,
+    "build": "athletic",
+    "skin": "#c09070",
+    "main": "#6a1a10",
+    "accent": "#f0b040",
+    "glow": "#ff7722",
+    "features": [
+      "beard",
+      "staff",
+      "cape"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#ff7722",
+      "dmg": 100
+    },
+    {
+      "move": "lowBolt",
+      "color": "#ffaa22"
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "counter"
+    }
+  ]
+}

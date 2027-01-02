@@ -96,6 +96,10 @@ const WEATHER = {
 };
 
 export class StageView {
+  setShadowSize(n) {
+    if (!this.sun || this.sun.shadow.mapSize.x === n) return;
+    this.sun.shadow.mapSize.set(n, n); this.sun.shadow.map?.dispose(); this.sun.shadow.map = null;
+  }
   constructor(scene, stage, opts = {}) {
     this.scene = scene; this.stage = stage; this.group = new THREE.Group(); scene.add(this.group);
     const theme = THEMES[stage.theme], rnd = new R(seedOf(stage.id));
@@ -132,7 +136,7 @@ export class StageView {
     // lights
     const hemi = new THREE.HemisphereLight(this.pal.bottom.clone().lerp(new THREE.Color(0xffffff), 0.3), new THREE.Color(theme.floor), 0.9); this.group.add(hemi); this.hemi = hemi;
     const sun = new THREE.DirectionalLight(this.pal.night ? 0x9ab0ff : this.pal.sun, this.pal.night ? 1.4 : 2.6);
-    sun.position.set(-4, 10, 8); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+    sun.position.set(-4, 10, 8); sun.castShadow = true; sun.shadow.mapSize.set(opts.shadow || 2048, opts.shadow || 2048); this.sun = sun;
     Object.assign(sun.shadow.camera, { left: -8, right: 8, top: 6, bottom: -2, near: 1, far: 40 }); sun.shadow.bias = -0.0005;
     this.group.add(sun); this.group.add(sun.target); this.sun = sun;
     // fill from the camera side so fighters always read clearly, day or night

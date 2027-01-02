@@ -1,0 +1,37 @@
+{
+  "id": "ixel",
+  "name": "IXEL",
+  "title": "Glass Oracle",
+  "archetype": "mystic",
+  "order": 6,
+  "look": {
+    "height": 1,
+    "build": "slim",
+    "skin": "#9ad6e6",
+    "main": "#1c5a6e",
+    "accent": "#e0fbff",
+    "glow": "#88ffff",
+    "features": [
+      "crystal",
+      "glowEyes",
+      "bald"
+    ]
+  },
+  "specials": [
+    {
+      "move": "freeze"
+    },
+    {
+      "move": "bolt",
+      "color": "#99ffff",
+      "speed": 13
+    },
+    {
+      "move": "teleport",
+      "strike": false
+    },
+    {
+      "move": "counter"
+    }
+  ]
+}

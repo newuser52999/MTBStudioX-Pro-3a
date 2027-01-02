@@ -1,0 +1,35 @@
+{
+  "id": "tessa",
+  "name": "TESSA",
+  "title": "Arc Welder",
+  "archetype": "striker",
+  "order": 36,
+  "look": {
+    "height": 0.98,
+    "build": "athletic",
+    "skin": "#f0d0b0",
+    "main": "#2a3a5a",
+    "accent": "#ffcc22",
+    "glow": "#55ccff",
+    "features": [
+      "helmet",
+      "robotic"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#55ccff"
+    },
+    {
+      "move": "freeze",
+      "color": "#55ccff"
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "slide"
+    }
+  ]
+}

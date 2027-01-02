@@ -1,0 +1,37 @@
+{
+  "id": "drex",
+  "name": "DREX",
+  "title": "Razor Wind",
+  "archetype": "ninja",
+  "order": 18,
+  "look": {
+    "height": 1,
+    "build": "athletic",
+    "skin": "#c49a78",
+    "main": "#3a0a0a",
+    "accent": "#b0b0b0",
+    "glow": "#ff4444",
+    "features": [
+      "mask",
+      "claws"
+    ]
+  },
+  "specials": [
+    {
+      "move": "spin",
+      "hits": 7,
+      "dmg": 22
+    },
+    {
+      "move": "slide"
+    },
+    {
+      "move": "diveKick"
+    },
+    {
+      "move": "bolt",
+      "color": "#ff4444",
+      "speed": 14
+    }
+  ]
+}

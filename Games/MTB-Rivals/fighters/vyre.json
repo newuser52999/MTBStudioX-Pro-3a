@@ -1,0 +1,39 @@
+{
+  "id": "vyre",
+  "name": "VYRE",
+  "title": "Storm Lancer",
+  "archetype": "mystic",
+  "order": 1,
+  "look": {
+    "height": 1.02,
+    "build": "athletic",
+    "skin": "#c8a486",
+    "main": "#1d2b4a",
+    "accent": "#9fb7d8",
+    "glow": "#66aaff",
+    "features": [
+      "shoulderPods",
+      "glowEyes",
+      "armor",
+      "longHair",
+      "circuitry",
+      "palmEmitter"
+    ]
+  },
+  "specials": [
+    {
+      "move": "spear",
+      "color": "#77bbff"
+    },
+    {
+      "move": "missiles",
+      "count": 8
+    },
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "rising"
+    }
+  ]
+}

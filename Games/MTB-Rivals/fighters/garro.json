@@ -1,0 +1,35 @@
+{
+  "id": "garro",
+  "name": "GARRO",
+  "title": "Bull Runner",
+  "archetype": "striker",
+  "order": 33,
+  "look": {
+    "height": 1.07,
+    "build": "athletic",
+    "skin": "#8a5a3a",
+    "main": "#7a1a1a",
+    "accent": "#e0d0b0",
+    "glow": "#ff3333",
+    "features": [
+      "horns",
+      "beard"
+    ]
+  },
+  "specials": [
+    {
+      "move": "dashStrike",
+      "vx": 19,
+      "dmg": 120
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "grab"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "id": "juno",
+  "name": "JUNO",
+  "title": "Sky Pilot",
+  "archetype": "striker",
+  "order": 15,
+  "look": {
+    "height": 0.95,
+    "build": "slim",
+    "skin": "#f2d0b5",
+    "main": "#8a3a1a",
+    "accent": "#f0e0c0",
+    "glow": "#ffdd55",
+    "features": [
+      "helmet",
+      "shoulderPods"
+    ]
+  },
+  "specials": [
+    {
+      "move": "missiles",
+      "count": 6
+    },
+    {
+      "move": "diveKick",
+      "vx": 14
+    },
+    {
+      "move": "dashStrike"
+    },
+    {
+      "move": "rising"
+    }
+  ]
+}

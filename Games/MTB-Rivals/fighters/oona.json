@@ -1,0 +1,37 @@
+{
+  "id": "oona",
+  "name": "OONA",
+  "title": "Reef Crusher",
+  "archetype": "grappler",
+  "order": 19,
+  "look": {
+    "height": 1.06,
+    "build": "heavy",
+    "skin": "#7fb0a0",
+    "main": "#1a4a5a",
+    "accent": "#e8c070",
+    "glow": "#55ffdd",
+    "features": [
+      "tail",
+      "claws",
+      "glowEyes"
+    ]
+  },
+  "specials": [
+    {
+      "move": "grab"
+    },
+    {
+      "move": "groundPound",
+      "color": "#55ffdd"
+    },
+    {
+      "move": "spin",
+      "hits": 4,
+      "dmg": 34
+    },
+    {
+      "move": "counter"
+    }
+  ]
+}

@@ -1,12 +1,13 @@
 {
-  "name": "mtb-rivals",
+  "name": "mtbfighter",
   "version": "1.0.0",
-  "description": "MTB Rivals: browser 3D fighting game, 40 fighters, 40 stages",
+  "description": "",
   "main": "index.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "test": "node tests/core.test.js"
+    "build": "node tools/fighters.mjs build && vite build",
+    "test": "node tools/fighters.mjs check && node tests/core.test.js && node tests/view.test.js && node tests/resolution.test.js && node tests/fighters.test.js",
+    "fighters": "node tools/fighters.mjs build"
   },
   "keywords": [],
   "author": "",
@@ -17,8 +18,5 @@
     "vite": "^8.4.6",
     "vite-plugin-singlefile": "^2.3.4"
   },
-  "type": "module",
-  "devDependencies": {
-    "playwright-core": "^1.63.0"
-  }
+  "type": "module"
 }

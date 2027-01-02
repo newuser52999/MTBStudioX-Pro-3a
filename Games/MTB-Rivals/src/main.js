@@ -1,6 +1,7 @@
 // MTB RIVALS: game flow (title, modes, select screens, fights, arcade ladder, cheats, options).
 import './style.css';
 import { Match, FPS } from './core/match.js';
+import { RES, OUTPUTS, resById } from './render/resolution.js';
 import { ROSTER, buildFighterData, ARCHETYPES } from './core/roster.js';
 import { STAGES } from './core/stages.js';
 import { CpuPlayer } from './core/ai.js';
@@ -15,11 +16,15 @@ const ui = document.getElementById('ui');
 const audio = new Audio();
 const controls = new Controls(app);
 const hud = new Hud(app); hud.show(false);
-const view = new GameView(canvas, matchMedia('(max-width: 900px)').matches ? 'low' : 'high');
 
 const save = (() => { try { return JSON.parse(localStorage.getItem('mtbrivals') || '{}'); } catch { return {}; } })();
 const persist = () => { try { localStorage.setItem('mtbrivals', JSON.stringify(save)); } catch { /* private mode */ } };
-const opts = Object.assign({ difficulty: 3, rounds: 2, music: 0.35, sfx: 0.8, voice: true, p2: 'cpu' }, save.opts || {});
+const opts = Object.assign({ difficulty: 3, rounds: 2, music: 0.35, sfx: 0.8, voice: true, p2: 'cpu', fps: 120, render: matchMedia('(max-width: 900px)').matches ? '720p' : '2k', output: 'screen' }, save.opts || {});
+delete opts.quality;
+// If the last session died while a resolution was being tried (browser killed for memory), start at 1080p.
+if (save.resPending) { opts.render = '1080p'; opts.output = 'screen'; save.resPending = false; save.opts = opts; try { localStorage.setItem('mtbrivals', JSON.stringify(save)); } catch {} }
+const view = new GameView(canvas, { render: opts.render, output: opts.output });
+view.onContextLost = () => { opts.render = '1080p'; opts.output = 'screen'; save.opts = opts; persist(); location.reload(); }; // GPU ran out of memory: fall back
 const cheats = Object.assign({}, save.cheats || {});
 let cheatsUnlocked = !!save.cheatsUnlocked;
 audio.setVolumes(opts.sfx, opts.music); audio.voice = opts.voice;
@@ -45,8 +50,8 @@ function el(html) { const d = document.createElement('div'); d.innerHTML = html.
 
 // ---------- attract mode (live CPU fight behind menus) ----------
 function startAttract() {
-  const a = ROSTER[Math.floor(Math.random() * 40)], b = ROSTER[Math.floor(Math.random() * 40)];
-  const st = STAGES[Math.floor(Math.random() * 40)];
+  const a = ROSTER[Math.floor(Math.random() * ROSTER.length)], b = ROSTER[Math.floor(Math.random() * ROSTER.length)];
+  const st = STAGES[Math.floor(Math.random() * STAGES.length)];
   attract = new Match(a, b, st, { cheats: {} });
   cpu = [new CpuPlayer(4, (Math.random() * 1e9) | 0), new CpuPlayer(4, (Math.random() * 1e9) | 0)];
   view.startMatch(attract);
@@ -57,7 +62,7 @@ function startAttract() {
 const Title = {
   cls: 'title',
   build(root) {
-    root.appendChild(el(`<div class="titlebox"><h1>MTB <span>RIVALS</span></h1><h2>40 FIGHTERS · 40 REALMS</h2>
+    root.appendChild(el(`<div class="titlebox"><h1>MTB <span>RIVALS</span></h1><h2>${ROSTER.length} FIGHTERS · ${STAGES.length} REALMS</h2>
       <p class="blink">PRESS START</p><p class="small">Keyboard · Gamepad · Touch</p></div>`));
   },
   input(a) { if (a === 'ok') { audio.ensure(); audio.play('select'); setScreen(Menu); } },
@@ -99,7 +104,7 @@ const Menu = {
 
 function Select(players, per = 1) {
   return {
-    cls: 'select', cur: [0, 39], picks: [], turn: 0,
+    cls: 'select', cur: [0, ROSTER.length - 1], picks: [], turn: 0,
     build(root) {
       const p = this.turn, c = ROSTER[this.cur[p]];
       const d = buildFighterData(c), arch = ARCHETYPES[c.arch];
@@ -114,7 +119,7 @@ function Select(players, per = 1) {
     },
     input(a) {
       const p = this.turn;
-      const move = (dx, dy) => { let k = this.cur[p]; k = (k + dx + 40) % 40; if (dy) k = (k + dy * 8 + 40) % 40; this.cur[p] = k; audio.play('ui', { f: 520 }); setScreen(this); };
+      const move = (dx, dy) => { let k = this.cur[p]; const N = ROSTER.length; k = (k + dx + N) % N; if (dy) k = (k + dy * 8 + N * 8) % N; this.cur[p] = k; audio.play('ui', { f: 520 }); setScreen(this); };
       if (a === 'left') move(-1, 0); if (a === 'right') move(1, 0); if (a === 'up') move(0, -1); if (a === 'down') move(0, 1);
       if (a === 'back') { if (this.picks.length) { this.picks.pop(); this.turn = this.picks.length < per ? 0 : 1; setScreen(this); } else setScreen(Menu); }
       if (a === 'ok') {
@@ -132,7 +137,7 @@ function Select(players, per = 1) {
 
 function StageSelect(a, b, partners) {
   return {
-    cls: 'select', cur: cheats.randomStage ? Math.floor(Math.random() * 40) : 0,
+    cls: 'select', cur: cheats.randomStage ? Math.floor(Math.random() * STAGES.length) : 0,
     build(root) {
       const s = STAGES[this.cur];
       root.appendChild(el(`<div class="selwrap"><h2>SELECT REALM</h2>
@@ -142,7 +147,7 @@ function StageSelect(a, b, partners) {
       root.querySelectorAll('.cell').forEach((cell) => cell.addEventListener('click', () => { if (this.cur === +cell.dataset.k) this.input('ok'); else { this.cur = +cell.dataset.k; setScreen(this); } }));
     },
     input(act) {
-      const move = (d) => { this.cur = (this.cur + d + 40) % 40; audio.play('ui', { f: 520 }); setScreen(this); };
+      const move = (d) => { this.cur = (this.cur + d + STAGES.length) % STAGES.length; audio.play('ui', { f: 520 }); setScreen(this); };
       if (act === 'left') move(-1); if (act === 'right') move(1); if (act === 'up') move(-8); if (act === 'down') move(8);
       if (act === 'back') setScreen(partners ? Select(2, 2) : Select(2));
       if (act === 'ok') { audio.play('select'); startFight(a, b, STAGES[this.cur], { p2Human: (mode === 'versus' || mode === 'team') && opts.p2 === 'human', training: mode === 'training', partners }); }
@@ -154,9 +159,10 @@ const Options = {
   cls: 'menu', i: 0,
   rows() {
     return [['CPU DIFFICULTY', ['', 'EASY', 'NORMAL', 'HARD', 'VERY HARD', 'MASTER'][opts.difficulty]], ['ROUNDS TO WIN', opts.rounds], ['MUSIC', Math.round(opts.music * 10)], ['EFFECTS', Math.round(opts.sfx * 10)],
-      ['ANNOUNCER', opts.voice ? 'ON' : 'OFF'], ['VERSUS PLAYER 2', opts.p2 === 'human' ? 'HUMAN' : 'CPU'], ['BACK', '']];
+      ['ANNOUNCER', opts.voice ? 'ON' : 'OFF'], ['VERSUS PLAYER 2', opts.p2 === 'human' ? 'HUMAN' : 'CPU'], ['RENDER RES', resById(opts.render).name + (view.plan.capped ? ' (GPU MAX ' + view.plan.render[0] + '×' + view.plan.render[1] + ')' : '')],
+      ['FRAME RATE', (opts.fps ? opts.fps + ' HZ' : 'MAX') + (measured ? ' · NOW ' + measured : '')], ['OUTPUT RES', OUTPUTS.find((o) => o.id === opts.output).name + ' · ' + view.plan.output[0] + '×' + view.plan.output[1] + ' ' + view.plan.mode.toUpperCase() + (opts.output !== 'screen' ? ' (WIDTH, WINDOW SHAPE)' : '')], ['BACK', '']];
   },
-  build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">OPTIONS</h1><ul>${this.rows().map(([k, v], n) => `<li class="${n === this.i ? 'sel' : ''}">${k} <em>${v}</em></li>`).join('')}</ul><p class="hint">Left / right to change</p></div>`)); },
+  build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">OPTIONS</h1><ul>${this.rows().map(([k, v], n) => `<li class="${n === this.i ? 'sel' : ''}">${k} <em>${v}</em></li>`).join('')}</ul><p class="hint">Left / right to change. Render above output = downscale (sharper, heavier). 8K+ needs a strong GPU.</p></div>`)); },
   input(a) {
     const n = this.rows().length;
     if (a === 'up') this.i = (this.i + n - 1) % n; if (a === 'down') this.i = (this.i + 1) % n;
@@ -168,7 +174,11 @@ const Options = {
       if (this.i === 3) opts.sfx = Math.max(0, Math.min(1, +(opts.sfx + d * 0.1).toFixed(1)));
       if (this.i === 4) opts.voice = !opts.voice;
       if (this.i === 5) opts.p2 = opts.p2 === 'human' ? 'cpu' : 'human';
-      if (this.i === 6 && a === 'ok') { setScreen(Menu); return; }
+      const cyc = (list, id) => list[(list.findIndex((r) => r.id === id) + d + list.length) % list.length].id;
+      if (this.i === 6) { opts.render = cyc(RES, opts.render); save.resPending = true; persist(); view.setResolution({ render: opts.render }); view.framesSinceRes = 0; }
+      if (this.i === 7) { const L = FRAME_RATES; opts.fps = L[(L.indexOf(opts.fps) + d + L.length) % L.length]; }
+      if (this.i === 8) { opts.output = cyc(OUTPUTS, opts.output); view.setResolution({ output: opts.output }); }
+      if (this.i === 9 && a === 'ok') { setScreen(Menu); return; }
       audio.setVolumes(opts.sfx, opts.music); audio.voice = opts.voice; save.opts = opts; persist(); audio.play('ui');
     }
     if (a === 'back') { setScreen(Menu); return; }
@@ -222,7 +232,7 @@ const HowTo = {
 // ---------- fights ----------
 function startFight(a, b, stage, o = {}) {
   attract = null;
-  const st = cheats.randomStage ? STAGES[Math.floor(Math.random() * 40)] : stage;
+  const st = cheats.randomStage ? STAGES[Math.floor(Math.random() * STAGES.length)] : stage;
   match = new Match(a, b, st, { cheats, roundsToWin: o.training ? 99 : opts.rounds, training: o.training, partners: o.partners });
   match.partnersEntries = o.partners;
   cpu = [null, o.p2Human || o.training ? null : new CpuPlayer(o.level ?? opts.difficulty, (Math.random() * 1e9) | 0)];
@@ -248,7 +258,7 @@ function showLadder() {
       root.appendChild(el(`<div class="selwrap ladder"><h2>ARCADE · FIGHT ${L.i + 1} OF ${L.foes.length}</h2><div class="tower">${L.foes.map((f, k) => `<div class="rung ${k === L.i ? 'now' : k < L.i ? 'done' : ''}"><img src="${portraits[f.id]}"><span>${f.name}</span></div>`).reverse().join('')}</div><p class="blink">PRESS START</p></div>`));
     },
     input(a) {
-      if (a === 'ok') { const lvl = Math.min(5, Math.max(1, opts.difficulty - 1 + Math.floor(L.i / 3))); startFight(L.player, L.foes[L.i], STAGES[(L.i * 4 + 3) % 40], { level: lvl }); }
+      if (a === 'ok') { const lvl = Math.min(5, Math.max(1, opts.difficulty - 1 + Math.floor(L.i / 3))); startFight(L.player, L.foes[L.i], STAGES[(L.i * 4 + 3) % STAGES.length], { level: lvl }); }
       if (a === 'back') { ladder = null; setScreen(Menu); }
     },
   });
@@ -293,9 +303,16 @@ function pause() {
 }
 
 // ---------- main loop ----------
+// Frame rate: 60 Hz lowest, 120 Hz default, up to 500 Hz or MAX (whatever the display refreshes at).
+// The browser can never draw faster than the monitor; the cap only holds frames back.
+export const FRAME_RATES = [60, 120, 144, 165, 240, 360, 500, 0]; // 0 = MAX
+let measured = 0, mCount = 0, mStart = 0;
 function loop(now) {
   requestAnimationFrame(loop);
+  const cap = opts.fps || 0;
+  if (cap && now - last < 1000 / cap - 1.2) return; // hold this display refresh, the cap is lower
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (++mCount >= 30) { measured = Math.round((mCount * 1000) / (now - mStart)); mCount = 0; mStart = now; }
   tick(dt);
 }
 function tick(dt) {
@@ -313,6 +330,7 @@ function tick(dt) {
     let steps = 0;
     while (acc >= 1 && steps < 14) {
       acc--; steps++;
+      for (const f of m.team ? m.team.flat() : m.f) { f.px = f.x; f.py = f.y; } // for smooth drawing between ticks
       const i0 = match && !match.demo ? controls.read(0) : cpu[0].input(m.f[0], m.f[1], m);
       const i1 = match ? (cpu[1] ? cpu[1].input(m.f[1], m.f[0], m) : match.p2Human ? controls.read(1) : { dir: 5, held: 0 }) : cpu[1].input(m.f[1], m.f[0], m);
       const ev = m.step([i0, i1]);
@@ -321,12 +339,15 @@ function tick(dt) {
     }
     if (acc > 8) acc = 0;
   }
+  view.alpha = paused ? 1 : Math.min(1, acc);
   if (match) hud.update(match, dt);
   view.frame(paused ? 0 : dt);
+  // the new resolution has drawn 10 frames without the tab dying: it is safe to keep
+  if (save.resPending && view.framesSinceRes !== undefined && ++view.framesSinceRes >= 10) { save.resPending = false; persist(); }
 }
 
 // ---------- boot ----------
-ui.innerHTML = '<div class="boot">Forging 40 fighters…</div>';
+ui.innerHTML = `<div class="boot">Forging ${ROSTER.length} fighters…</div>`;
 setTimeout(() => {
   portraits = GameView.portraits(ROSTER.map(buildFighterData));
   const hm = /^#movie-(\w+)-(\w+)-(\w+)/.exec(location.hash);
@@ -336,5 +357,5 @@ setTimeout(() => {
     match.demo = true; match.roundsToWin = 1; cpu[0] = new CpuPlayer(5, 99); controls.showTouch(false); ui.innerHTML = '';
   } else { startAttract(); setScreen(Title); }
   if (/-capture$/.test(location.hash) || /capture/.test(location.search)) window.__tick = (d) => tick(d); else requestAnimationFrame(loop);
-  window.__game = { get match() { return match; }, get screen() { return screen; }, portraits: () => Object.keys(portraits).length, view };
+  window.__game = { __tickDt: (d) => tick(d), testOpt: (row) => { if (screen !== Options) setScreen(Options); Options.i = Options.rows().findIndex((r) => r[0] === row); Options.input('right'); }, get match() { return match; }, get screen() { return screen; }, portraits: () => Object.keys(portraits).length, view };
 }, 30);

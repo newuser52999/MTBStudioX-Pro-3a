@@ -1,0 +1,35 @@
+{
+  "id": "halvar",
+  "name": "HALVAR",
+  "title": "Frost Warden",
+  "archetype": "brute",
+  "order": 14,
+  "look": {
+    "height": 1.14,
+    "build": "heavy",
+    "skin": "#e8d0c0",
+    "main": "#2c4a66",
+    "accent": "#dfe9f2",
+    "glow": "#aaddff",
+    "features": [
+      "beard",
+      "helmet",
+      "axe"
+    ]
+  },
+  "specials": [
+    {
+      "move": "freeze"
+    },
+    {
+      "move": "axeToss",
+      "color": "#aaddff"
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "grab"
+    }
+  ]
+}

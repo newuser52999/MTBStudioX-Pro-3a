@@ -1,0 +1,37 @@
+{
+  "id": "liora",
+  "name": "LIORA",
+  "title": "Sun Weaver",
+  "archetype": "mystic",
+  "order": 17,
+  "look": {
+    "height": 0.98,
+    "build": "slim",
+    "skin": "#e9c39c",
+    "main": "#e0a020",
+    "accent": "#ffffff",
+    "glow": "#ffee88",
+    "features": [
+      "longHair",
+      "cape",
+      "wings"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#ffee88"
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "teleport",
+      "strike": false
+    },
+    {
+      "move": "freeze",
+      "color": "#ffffaa"
+    }
+  ]
+}

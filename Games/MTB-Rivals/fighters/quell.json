@@ -1,0 +1,36 @@
+{
+  "id": "quell",
+  "name": "QUELL",
+  "title": "Void Monk",
+  "archetype": "mystic",
+  "order": 27,
+  "look": {
+    "height": 1,
+    "build": "athletic",
+    "skin": "#9a7a6a",
+    "main": "#3a1a5a",
+    "accent": "#e0c0ff",
+    "glow": "#aa66ff",
+    "features": [
+      "bald",
+      "glowEyes",
+      "cape"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#aa66ff"
+    },
+    {
+      "move": "counter"
+    },
+    {
+      "move": "teleport",
+      "strike": false
+    },
+    {
+      "move": "rising"
+    }
+  ]
+}

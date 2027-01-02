@@ -1,0 +1,35 @@
+{
+  "id": "kaida",
+  "name": "KAIDA",
+  "title": "Moon Blade",
+  "archetype": "ninja",
+  "order": 4,
+  "look": {
+    "height": 0.97,
+    "build": "slim",
+    "skin": "#e8c3a0",
+    "main": "#2a1838",
+    "accent": "#d8d0f0",
+    "glow": "#cc88ff",
+    "features": [
+      "hood",
+      "sword",
+      "cape"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#cc88ff"
+    },
+    {
+      "move": "slide"
+    },
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "diveKick"
+    }
+  ]
+}

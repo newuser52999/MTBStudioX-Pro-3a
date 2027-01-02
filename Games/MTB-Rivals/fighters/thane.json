@@ -1,0 +1,40 @@
+{
+  "id": "thane",
+  "name": "THANE",
+  "title": "Storm Hammer",
+  "archetype": "brute",
+  "order": 21,
+  "look": {
+    "height": 1.15,
+    "build": "heavy",
+    "skin": "#d8b090",
+    "main": "#3a3a4a",
+    "accent": "#c0c8d0",
+    "glow": "#88aaff",
+    "features": [
+      "beard",
+      "helmet",
+      "armor"
+    ]
+  },
+  "specials": [
+    {
+      "move": "groundPound",
+      "color": "#88aaff",
+      "dmg": 100
+    },
+    {
+      "move": "bolt",
+      "color": "#88aaff",
+      "speed": 9,
+      "dmg": 110
+    },
+    {
+      "move": "grab"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 12
+    }
+  ]
+}

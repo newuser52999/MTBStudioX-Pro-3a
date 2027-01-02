@@ -7,6 +7,8 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { FighterModel } from './fighterModel.js';
 import { StageView } from './stageView.js';
 import { Fx } from './fx.js';
+import { plan, gpuMaxWidth, shadowSize, makeResampler, memoryBudget } from './resolution.js';
+import { setDetail, detailForWidth } from './anatomy.js';
 
 const U = 0.01;
 
@@ -22,27 +24,47 @@ export function cameraTarget(a, b, fov, aspect) {
 }
 
 export class GameView {
-  constructor(canvas, quality = 'high') {
-    this.quality = quality;
+  constructor(canvas, res = { render: '1080p', output: 'screen' }) {
+    this.res = { ...res };
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, quality === 'high' ? 2 : 1.25));
+    this.renderer.setPixelRatio(1);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping; this.renderer.toneMappingExposure = 1.25;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true; this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(26, 16 / 9, 0.1, 2000);
-    this.composer = new EffectComposer(this.renderer);
+    // The scene is drawn into an off-screen target at the render resolution, then resampled to the output size.
+    this.target = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, samples: 4 });
+    this.composer = new EffectComposer(this.renderer, this.target);
+    this.composer.renderToScreen = false;
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(512, 512), 0.55, 0.5, 0.82);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
+    this.resampler = makeResampler();
     this.cam = { x: 0, y: 1.3, z: 9, shake: 0, zoomPunch: 0, focus: null };
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.onContextLost?.(); });
     addEventListener('resize', () => this.resize()); this.resize();
   }
+  // res = { render: '720p'…'16k', output: 'screen' | '1080p'…'16k' }
+  setResolution(res) { this.res = { ...this.res, ...res }; this.resize(); if (this.stage) this.stage.setShadowSize(shadowSize(this.plan.render[0])); }
   resize() {
-    const w = innerWidth, h = innerHeight;
-    this.renderer.setSize(w, h, false); this.composer.setSize(w, h);
+    const w = innerWidth || 1280, h = innerHeight || 720;
+    const gl = this.renderer.getContext();
+    this.plan = plan(this.res.render, this.res.output, w, h, devicePixelRatio || 1, gpuMaxWidth(gl, w / h), memoryBudget(navigator.deviceMemory || 4));
+    const samples = this.plan.msaa ? 4 : 0;
+    if (this.composer.renderTarget1.samples !== samples) { this.composer.renderTarget1.samples = samples; this.composer.renderTarget2.samples = samples; this.composer.renderTarget1.dispose(); this.composer.renderTarget2.dispose(); }
+    const [rw, rh] = this.plan.render, [ow, oh] = this.plan.output;
+    this.renderer.setSize(ow, oh, false); // canvas backing store = output resolution; CSS keeps it window-sized
+    this.composer.setPixelRatio(1); this.composer.setSize(rw, rh);
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
+    this.resampler.mat.uniforms.srcSize.value.set(rw, rh); this.resampler.mat.uniforms.ratio.value = this.plan.ratio;
+  }
+  present() {
+    this.composer.render();
+    const r = this.resampler; r.mat.uniforms.src.value = this.composer.readBuffer.texture;
+    this.renderer.setRenderTarget(null); this.renderer.setViewport(0, 0, this.plan.output[0], this.plan.output[1]);
+    this.renderer.render(r.scene, r.camera);
   }
   clear() {
     if (this.stage) this.stage.dispose();
@@ -53,8 +75,9 @@ export class GameView {
   startMatch(match, opts = {}) {
     this.clear();
     this.match = match; this.opts = opts;
-    this.stage = new StageView(this.scene, match.stage, { dark: match.cheats.darkStage });
+    this.stage = new StageView(this.scene, match.stage, { dark: match.cheats.darkStage, shadow: shadowSize(this.plan.render[0]) });
     // One model per fighter (four in a tag-team match); only the two active fighters are shown.
+    setDetail(detailForWidth(this.plan.render[0])); // more triangles when the image is rendered larger
     const all = match.team ? match.team.flat() : match.f;
     this.modelMap = new Map(all.map((f) => [f, new FighterModel(f.data, { bigHead: match.cheats.bigHeads })]));
     for (const m of this.modelMap.values()) this.scene.add(m.group);
@@ -111,7 +134,8 @@ export class GameView {
     for (const [f, mdl] of this.modelMap) if (!m.f.includes(f)) mdl.group.visible = false;
     for (let i = 0; i < 2; i++) {
       const f = m.f[i], model = this.models[i];
-      model.update(f, dt, { charged: f.meter >= 1000 });
+      const k = this.alpha ?? 1, lerp = (p, c) => (p === undefined || Math.abs(c - p) > 200 ? c : p + (c - p) * k); // no smoothing across teleports/tags
+      model.update(f, dt, { charged: f.meter >= 1000, ix: lerp(f.px, f.x), iy: lerp(f.py, f.y) });
       if (this.finaleHide === i) { model.group.scale.multiplyScalar(0.92); model.group.position.y += 0.02; if (model.group.scale.x < 0.02) model.group.visible = false; }
       else model.group.scale.setScalar(1);
       const gh = this.ghosts[i];
@@ -123,7 +147,8 @@ export class GameView {
     this.fx.syncProjectiles(m.projectiles, dt); this.fx.update(dt);
     // camera: frame both fighters, widen as they separate, clamp to the stage
     const [a, b] = m.f, sep = Math.abs(a.x - b.x) * U;
-    let { x: tx, y: ty, z: tz } = cameraTarget(a, b, this.camera.fov, this.camera.aspect);
+    const k = this.alpha ?? 1, ip = (f) => ({ x: f.px === undefined ? f.x : f.px + (f.x - f.px) * k, y: f.py === undefined ? f.y : f.py + (f.y - f.py) * k });
+    let { x: tx, y: ty, z: tz } = cameraTarget(ip(a), ip(b), this.camera.fov, this.camera.aspect);
     if (this.cam.focus && m.phase === 'matchEnd' && m.phaseT > 60) this.cam.focus = m.winner; // show the winner's victory
     if (this.focusT > 0) { this.focusT -= dt; if (this.focusT <= 0 && !m.cine && m.phase === 'fight') this.cam.focus = null; }
     if (this.superDim > 0) { this.superDim = Math.max(0, this.superDim - dt * 1.6); this.renderer.toneMappingExposure = 1.25 * (1 - Math.min(0.65, this.superDim * 0.6)); }
@@ -141,7 +166,7 @@ export class GameView {
     this.camera.lookAt(c.x + sx * 0.5, c.y, 0);
     this.stage.sun.position.set(c.x - 4, 10, 8); this.stage.sun.target.position.set(c.x, 0, 0);
     this.stage.update(dt, c.x);
-    this.composer.render();
+    this.present();
   }
   // Small renders for menus: a portrait of a fighter (data URL).
   static portraits(list, size = 160) {

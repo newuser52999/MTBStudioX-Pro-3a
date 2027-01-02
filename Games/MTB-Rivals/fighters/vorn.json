@@ -1,0 +1,38 @@
+{
+  "id": "vorn",
+  "name": "VORN",
+  "title": "Chain Lord",
+  "archetype": "grappler",
+  "order": 37,
+  "look": {
+    "height": 1.09,
+    "build": "heavy",
+    "skin": "#b09080",
+    "main": "#2a2a2a",
+    "accent": "#8a0000",
+    "glow": "#ff2222",
+    "features": [
+      "chains",
+      "helmet",
+      "armor"
+    ]
+  },
+  "specials": [
+    {
+      "move": "grab",
+      "dmg": 190
+    },
+    {
+      "move": "spin",
+      "hits": 5,
+      "dmg": 28
+    },
+    {
+      "move": "counter"
+    },
+    {
+      "move": "lowBolt",
+      "color": "#ff2222"
+    }
+  ]
+}

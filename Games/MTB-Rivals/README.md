@@ -44,3 +44,14 @@ Cheat menu: on the main menu, press Down, Up, Left, Right, Block, Block, Run.
 - Stages are painted in code.
 - Performance has not been measured on the target Windows PC (Ryzen AI 9 HX 470 / Radeon 890M) yet.
 - The finale is a non-gory energy effect.
+
+## Graphics: render and output resolution
+Options → RENDER RES (720p, 1080p, 2K, 4K, 6K, 8K, 10K, 12K, 16K) and OUTPUT RES (SCREEN or any of those).
+Render above output = downscale (supersampling: cleaner edges, finer detail; e.g. 12K → 4K or 12K → 1080p).
+Render below output = upscale (faster, with light sharpening). Higher render resolutions also build fighters
+with more triangles (about 11K per fighter at 720p up to about 256K–298K at 8K+) and sharper shadows.
+The GPU's own limit caps the render size (shown as "GPU MAX"); if the GPU runs out of memory the game resets
+to 1080p. 8K and above need a strong desktop GPU.
+
+## Fighter data files
+The 40 fighters are JSON files in `fighters/`, one per fighter. See `fighters/README.md`.
