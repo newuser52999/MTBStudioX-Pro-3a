@@ -1,0 +1,37 @@
+{
+  "id": "brick",
+  "name": "BRICK",
+  "title": "Steel Mill",
+  "archetype": "brute",
+  "order": 28,
+  "look": {
+    "height": 1.16,
+    "build": "heavy",
+    "skin": "#9a7050",
+    "main": "#5a4a3a",
+    "accent": "#ff8800",
+    "glow": "#ff8800",
+    "features": [
+      "helmet",
+      "robotic",
+      "shoulderPods"
+    ]
+  },
+  "specials": [
+    {
+      "move": "missiles",
+      "count": 6,
+      "dmg": 26
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "grab"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 11
+    }
+  ]
+}

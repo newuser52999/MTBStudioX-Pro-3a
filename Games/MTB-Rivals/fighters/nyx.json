@@ -1,0 +1,36 @@
+{
+  "id": "nyx",
+  "name": "NYX",
+  "title": "Night Veil",
+  "archetype": "ninja",
+  "order": 10,
+  "look": {
+    "height": 0.99,
+    "build": "slim",
+    "skin": "#d7b59a",
+    "main": "#101018",
+    "accent": "#5a2a6a",
+    "glow": "#9955ff",
+    "features": [
+      "mask",
+      "hood",
+      "glowEyes"
+    ]
+  },
+  "specials": [
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "freeze",
+      "color": "#9955ff"
+    },
+    {
+      "move": "slide"
+    },
+    {
+      "move": "spin",
+      "hits": 6
+    }
+  ]
+}

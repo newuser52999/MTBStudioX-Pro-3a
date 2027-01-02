@@ -1,0 +1,35 @@
+{
+  "id": "esme",
+  "name": "ESME",
+  "title": "Rose Hex",
+  "archetype": "mystic",
+  "order": 29,
+  "look": {
+    "height": 0.96,
+    "build": "slim",
+    "skin": "#f0c8b8",
+    "main": "#5a0a1a",
+    "accent": "#ff6a8a",
+    "glow": "#ff5588",
+    "features": [
+      "longHair",
+      "cape"
+    ]
+  },
+  "specials": [
+    {
+      "move": "freeze",
+      "color": "#ff5588"
+    },
+    {
+      "move": "bolt",
+      "color": "#ff5588"
+    },
+    {
+      "move": "spin"
+    },
+    {
+      "move": "teleport"
+    }
+  ]
+}

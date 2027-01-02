@@ -1,0 +1,35 @@
+{
+  "id": "sable",
+  "name": "SABLE",
+  "title": "Smoke Thief",
+  "archetype": "ninja",
+  "order": 26,
+  "look": {
+    "height": 0.98,
+    "build": "slim",
+    "skin": "#d2ad90",
+    "main": "#2a2a2a",
+    "accent": "#4a6a4a",
+    "glow": "#aaaaaa",
+    "features": [
+      "hood",
+      "mask"
+    ]
+  },
+  "specials": [
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "lowBolt",
+      "color": "#888888"
+    },
+    {
+      "move": "slide"
+    },
+    {
+      "move": "grab",
+      "dmg": 150
+    }
+  ]
+}

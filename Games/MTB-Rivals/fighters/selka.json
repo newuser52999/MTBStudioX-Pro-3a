@@ -1,0 +1,34 @@
+{
+  "id": "selka",
+  "name": "SELKA",
+  "title": "Tide Dancer",
+  "archetype": "striker",
+  "order": 8,
+  "look": {
+    "height": 0.96,
+    "build": "athletic",
+    "skin": "#f0cdb0",
+    "main": "#0e5a7a",
+    "accent": "#f6e7c1",
+    "glow": "#44ddff",
+    "features": [
+      "longHair"
+    ]
+  },
+  "specials": [
+    {
+      "move": "lowBolt",
+      "color": "#44ddff"
+    },
+    {
+      "move": "spin"
+    },
+    {
+      "move": "diveKick"
+    },
+    {
+      "move": "rising",
+      "dmg": 95
+    }
+  ]
+}

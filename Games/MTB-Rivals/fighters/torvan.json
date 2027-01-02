@@ -1,0 +1,36 @@
+{
+  "id": "torvan",
+  "name": "TORVAN",
+  "title": "Iron Bastion",
+  "archetype": "grappler",
+  "order": 5,
+  "look": {
+    "height": 1.12,
+    "build": "heavy",
+    "skin": "#b58863",
+    "main": "#55575c",
+    "accent": "#c9a23a",
+    "glow": "#ffaa33",
+    "features": [
+      "armor",
+      "helmet",
+      "bald"
+    ]
+  },
+  "specials": [
+    {
+      "move": "grab",
+      "dmg": 200
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "counter"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 14
+    }
+  ]
+}

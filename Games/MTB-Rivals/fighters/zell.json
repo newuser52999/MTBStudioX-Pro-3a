@@ -1,0 +1,38 @@
+{
+  "id": "zell",
+  "name": "ZELL",
+  "title": "Circuit Fist",
+  "archetype": "striker",
+  "order": 12,
+  "look": {
+    "height": 1,
+    "build": "athletic",
+    "skin": "#a0a8b0",
+    "main": "#303844",
+    "accent": "#22e0a0",
+    "glow": "#22ffaa",
+    "features": [
+      "robotic",
+      "glowEyes",
+      "helmet",
+      "circuitry"
+    ]
+  },
+  "specials": [
+    {
+      "move": "missiles",
+      "count": 4,
+      "color": "#22ffaa"
+    },
+    {
+      "move": "dashStrike"
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "freeze",
+      "color": "#22ffaa"
+    }
+  ]
+}

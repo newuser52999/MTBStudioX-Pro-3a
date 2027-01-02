@@ -1,0 +1,37 @@
+{
+  "id": "mok",
+  "name": "MOK",
+  "title": "Jungle King",
+  "archetype": "brute",
+  "order": 35,
+  "look": {
+    "height": 1.13,
+    "build": "heavy",
+    "skin": "#5a3a2a",
+    "main": "#2a5a1a",
+    "accent": "#c0a040",
+    "glow": "#ccff55",
+    "features": [
+      "claws",
+      "tail",
+      "bald"
+    ]
+  },
+  "specials": [
+    {
+      "move": "grab"
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "spin",
+      "hits": 4,
+      "dmg": 36
+    },
+    {
+      "move": "dashStrike",
+      "vx": 13
+    }
+  ]
+}

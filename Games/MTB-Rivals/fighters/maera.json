@@ -1,0 +1,36 @@
+{
+  "id": "maera",
+  "name": "MAERA",
+  "title": "Serpent Queen",
+  "archetype": "grappler",
+  "order": 13,
+  "look": {
+    "height": 1.01,
+    "build": "athletic",
+    "skin": "#cfa07a",
+    "main": "#21432b",
+    "accent": "#d4af37",
+    "glow": "#77ff55",
+    "features": [
+      "tail",
+      "longHair",
+      "armor"
+    ]
+  },
+  "specials": [
+    {
+      "move": "grab"
+    },
+    {
+      "move": "slide",
+      "vx": 17
+    },
+    {
+      "move": "lowBolt",
+      "color": "#77ff55"
+    },
+    {
+      "move": "spin"
+    }
+  ]
+}

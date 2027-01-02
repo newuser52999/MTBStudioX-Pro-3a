@@ -1,0 +1,38 @@
+{
+  "id": "brann",
+  "name": "BRANN",
+  "title": "Highland Axe",
+  "archetype": "brute",
+  "order": 2,
+  "look": {
+    "height": 1.08,
+    "build": "heavy",
+    "skin": "#d9a77f",
+    "main": "#2f5d3a",
+    "accent": "#8a1c1c",
+    "glow": "#ffcc66",
+    "features": [
+      "kilt",
+      "axe",
+      "beard",
+      "longHair",
+      "furCloak",
+      "sporran"
+    ]
+  },
+  "specials": [
+    {
+      "move": "axeToss"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 16
+    },
+    {
+      "move": "groundPound"
+    },
+    {
+      "move": "grab"
+    }
+  ]
+}

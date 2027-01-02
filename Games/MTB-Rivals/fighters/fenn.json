@@ -1,0 +1,35 @@
+{
+  "id": "fenn",
+  "name": "FENN",
+  "title": "Fox Runner",
+  "archetype": "striker",
+  "order": 31,
+  "look": {
+    "height": 0.94,
+    "build": "slim",
+    "skin": "#e0b090",
+    "main": "#d06020",
+    "accent": "#f0f0f0",
+    "glow": "#ffaa55",
+    "features": [
+      "tail",
+      "longHair"
+    ]
+  },
+  "specials": [
+    {
+      "move": "slide"
+    },
+    {
+      "move": "dashStrike",
+      "vx": 20
+    },
+    {
+      "move": "diveKick"
+    },
+    {
+      "move": "spin",
+      "hits": 5
+    }
+  ]
+}

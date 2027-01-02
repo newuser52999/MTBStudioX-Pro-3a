@@ -1,0 +1,33 @@
+{
+  "id": "rook",
+  "name": "ROOK",
+  "title": "Street Titan",
+  "archetype": "striker",
+  "order": 7,
+  "look": {
+    "height": 1.03,
+    "build": "athletic",
+    "skin": "#8d5a3b",
+    "main": "#2b2b2b",
+    "accent": "#e04a2a",
+    "glow": "#ff6633",
+    "features": [
+      "beard"
+    ]
+  },
+  "specials": [
+    {
+      "move": "dashStrike"
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "bolt",
+      "color": "#ff6633"
+    },
+    {
+      "move": "slide"
+    }
+  ]
+}

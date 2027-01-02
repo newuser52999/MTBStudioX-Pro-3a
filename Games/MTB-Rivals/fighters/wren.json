@@ -1,0 +1,35 @@
+{
+  "id": "wren",
+  "name": "WREN",
+  "title": "Leaf Shadow",
+  "archetype": "ninja",
+  "order": 38,
+  "look": {
+    "height": 0.93,
+    "build": "slim",
+    "skin": "#e0c0a0",
+    "main": "#3a5a2a",
+    "accent": "#a0c060",
+    "glow": "#99ff66",
+    "features": [
+      "hood",
+      "wings"
+    ]
+  },
+  "specials": [
+    {
+      "move": "diveKick",
+      "vx": 15
+    },
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "lowBolt",
+      "color": "#99ff66"
+    },
+    {
+      "move": "slide"
+    }
+  ]
+}

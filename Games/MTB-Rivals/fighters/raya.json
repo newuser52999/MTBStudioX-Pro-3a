@@ -1,0 +1,35 @@
+{
+  "id": "raya",
+  "name": "RAYA",
+  "title": "Desert Comet",
+  "archetype": "striker",
+  "order": 24,
+  "look": {
+    "height": 0.97,
+    "build": "athletic",
+    "skin": "#b07850",
+    "main": "#c06a20",
+    "accent": "#2a1a10",
+    "glow": "#ffaa44",
+    "features": [
+      "longHair",
+      "sword"
+    ]
+  },
+  "specials": [
+    {
+      "move": "slide",
+      "vx": 18
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "bolt",
+      "color": "#ffaa44"
+    },
+    {
+      "move": "diveKick"
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "id": "yuri",
+  "name": "YURI",
+  "title": "Silver Fang",
+  "archetype": "ninja",
+  "order": 34,
+  "look": {
+    "height": 0.97,
+    "build": "athletic",
+    "skin": "#e8c8a8",
+    "main": "#c0c0c8",
+    "accent": "#1a3a6a",
+    "glow": "#88ccff",
+    "features": [
+      "longHair",
+      "sword",
+      "mask"
+    ]
+  },
+  "specials": [
+    {
+      "move": "bolt",
+      "color": "#c0c0ff",
+      "speed": 14
+    },
+    {
+      "move": "teleport"
+    },
+    {
+      "move": "diveKick"
+    },
+    {
+      "move": "counter"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "id": "ashka",
+  "name": "ASHKA",
+  "title": "Cinder Witch",
+  "archetype": "mystic",
+  "order": 32,
+  "look": {
+    "height": 0.99,
+    "build": "slim",
+    "skin": "#c8a080",
+    "main": "#2a1a1a",
+    "accent": "#ff5522",
+    "glow": "#ff5522",
+    "features": [
+      "hood",
+      "staff",
+      "glowEyes"
+    ]
+  },
+  "specials": [
+    {
+      "move": "lowBolt",
+      "color": "#ff5522"
+    },
+    {
+      "move": "bolt",
+      "color": "#ff3311"
+    },
+    {
+      "move": "rising"
+    },
+    {
+      "move": "teleport",
+      "strike": false
+    }
+  ]
+}
