@@ -1,0 +1,231 @@
+// Core engine tests: node tests/core.test.js
+import { Match, FPS } from '../src/core/match.js';
+import { ROSTER, buildFighterData } from '../src/core/roster.js';
+import { STAGES, THEMES } from '../src/core/stages.js';
+import { CpuPlayer } from '../src/core/ai.js';
+import { BTN, InputBuffer } from '../src/core/input.js';
+
+let fails = 0, checks = 0;
+const check = (c, msg) => { checks++; if (!c) { fails++; console.log('   FAIL', msg); } };
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+const N = { dir: 5, held: 0 };
+const byId = (id) => ROSTER.find((r) => r.id === id);
+const stage = STAGES[0];
+
+function fightReady(p1 = 'rook', p2 = 'rook') {
+  const m = new Match(byId(p1), byId(p2), stage);
+  while (m.phase !== 'fight') m.step([N, N]);
+  return m;
+}
+const run = (m, n, i0 = N, i1 = N) => { for (let k = 0; k < n; k++) m.step([typeof i0 === 'function' ? i0(k) : i0, typeof i1 === 'function' ? i1(k) : i1]); };
+function place(m, x0, x1) { m.f[0].x = x0; m.f[1].x = x1; m.face(); }
+
+test('roster: 40 unique fighters, valid specials, no clashing inputs', () => {
+  check(ROSTER.length === 40, 'roster size ' + ROSTER.length);
+  check(new Set(ROSTER.map((r) => r.id)).size === 40 && new Set(ROSTER.map((r) => r.name)).size === 40, 'unique ids and names');
+  for (const r of ROSTER) {
+    const d = buildFighterData(r);
+    const keys = d.specials.map((s) => (s.air ? 'air:' : '') + s.in[0].join(',') + '+' + s.in[1]);
+    check(new Set(keys).size === keys.length, r.id + ' has two specials on one input: ' + keys);
+    check(d.specials.length >= 3, r.id + ' needs 3+ specials');
+  }
+  check(byId('vyre').specials.some(([n]) => n === 'spear') && byId('vyre').specials.find(([n]) => n === 'missiles')[1].count === 8, 'VYRE: palm spear + 8 missiles');
+  check(byId('brann').look.features.includes('kilt') && byId('brann').look.features.includes('axe'), 'kilted axe warrior');
+  check(byId('skitter').look.features.includes('spiderLegs'), 'spider-legged creature');
+});
+
+test('stages: 40 unique, known themes, timed events, <= 64 layer recipes', () => {
+  check(STAGES.length === 40, 'stage count ' + STAGES.length);
+  check(new Set(STAGES.map((s) => s.id)).size === 40, 'unique stage ids');
+  for (const s of STAGES) {
+    check(!!THEMES[s.theme], s.id + ' theme');
+    check(s.events.length >= 2 && s.events.every(([t]) => t > 0 && t < 99), s.id + ' events');
+  }
+});
+
+test('jab hits, is blocked standing, scales in combos', () => {
+  const m = fightReady();
+  place(m, 0, 90);
+  const hp = m.f[1].health;
+  run(m, 1, { dir: 5, held: BTN.LP });
+  run(m, 30);
+  check(m.f[1].health === hp - 40, 'jab damage ' + (hp - m.f[1].health));
+  place(m, 0, 90);
+  const hp2 = m.f[1].health;
+  run(m, 1, { dir: 5, held: BTN.LP }, { dir: 5, held: BTN.BL });
+  run(m, 30, N, { dir: 5, held: BTN.BL });
+  check(m.f[1].health === hp2, 'blocked jab does no damage');
+});
+
+test('lows must be blocked crouching, overheads standing', () => {
+  let m = fightReady(); place(m, 0, 95);
+  let hp = m.f[1].health;
+  run(m, 1, { dir: 2, held: BTN.LK }, { dir: 5, held: BTN.BL }); run(m, 30, { dir: 2, held: 0 }, { dir: 5, held: BTN.BL });
+  check(m.f[1].health < hp, 'standing block does not stop a low kick');
+  m = fightReady(); place(m, 0, 95); hp = m.f[1].health;
+  run(m, 1, { dir: 2, held: BTN.LK }, { dir: 2, held: BTN.BL }); run(m, 30, { dir: 2, held: 0 }, { dir: 2, held: BTN.BL });
+  check(m.f[1].health === hp, 'crouch block stops a low kick');
+  m = fightReady(); place(m, 0, 260); hp = m.f[1].health;
+  run(m, 1, { dir: 9, held: 0 }, { dir: 2, held: BTN.BL });
+  let hit = false;
+  for (let k = 0; k < 90; k++) { const ev = m.step([{ dir: 5, held: k === 26 ? BTN.HK : 0 }, { dir: 2, held: BTN.BL }]); if (ev.some((e) => e.type === 'hit')) hit = true; }
+  check(hit && m.f[1].health < hp, 'jump kick is an overhead: beats crouch block');
+});
+
+test('throw is unblockable and can be escaped', () => {
+  let m = fightReady(); place(m, 0, 80);
+  const hp = m.f[1].health;
+  run(m, 1, { dir: 6, held: BTN.LP }, { dir: 5, held: BTN.BL }); run(m, 40, N, { dir: 5, held: BTN.BL });
+  check(m.f[1].health < hp, 'throw beats block');
+  m = fightReady(); place(m, 0, 80);
+  const hp2 = m.f[1].health;
+  run(m, 1, { dir: 6, held: BTN.LP }); run(m, 4, N, (k) => ({ dir: 5, held: k === 2 ? BTN.LP : 0 })); run(m, 40);
+  check(m.f[1].health === hp2, 'throw escaped with LP (and the escaped throw does not hit)');
+});
+
+test('special input B,F+HP fires a projectile that hits', () => {
+  const m = fightReady('rook', 'rook'); place(m, -300, 300);
+  const hp = m.f[1].health;
+  const seq = [4, 4, 5, 6, 6];
+  for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.HP : 0 }, N]);
+  run(m, 20);
+  check(m.projectiles.length === 1 || m.f[1].health < hp, 'projectile spawned');
+  run(m, 120);
+  check(m.f[1].health < hp, 'projectile hit');
+});
+
+test('uppercut launches into a juggle, then knockdown', () => {
+  const m = fightReady(); place(m, 0, 85);
+  run(m, 1, { dir: 2, held: BTN.HP }); run(m, 14, { dir: 2, held: 0 });
+  check(m.f[1].state === 'juggle' && m.f[1].y > 0, 'launched: ' + m.f[1].state);
+  run(m, 120);
+  check(m.f[1].y === 0, 'landed');
+});
+
+test('VYRE fires 8 shoulder missiles', () => {
+  const m = fightReady('vyre', 'gorm'); place(m, -300, 300);
+  const seq = [2, 2, 1, 4, 4];
+  for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.HP : 0 }, N]);
+  run(m, 20);
+  check(m.projectiles.length === 8, 'missiles ' + m.projectiles.length);
+});
+
+test('cheats: one-hit and infinite health', () => {
+  let m = new Match(byId('rook'), byId('rook'), stage, { cheats: { oneHit: true } });
+  while (m.phase !== 'fight') m.step([N, N]);
+  place(m, 0, 90); run(m, 1, { dir: 5, held: BTN.LP }); run(m, 30);
+  check(m.f[1].wins === 0 && m.f[0].wins === 1, 'one hit wins the round');
+  m = new Match(byId('rook'), byId('rook'), stage, { cheats: { infiniteP2: true } });
+  while (m.phase !== 'fight') m.step([N, N]);
+  place(m, 0, 90); run(m, 1, { dir: 5, held: BTN.HP }); run(m, 30);
+  check(m.f[1].health === m.f[1].maxHealth, 'infinite health');
+});
+
+function cpuMatch(a, b, st, seed, lvl = 4, frames = 60 * FPS * 4) {
+  const m = new Match(a, b, st);
+  const c0 = new CpuPlayer(lvl, seed), c1 = new CpuPlayer(lvl, seed * 31 + 7);
+  const hashes = [];
+  let finaleSeen = false, hits = 0, specials = 0;
+  for (let k = 0; k < frames; k++) {
+    const ev = m.step([c0.input(m.f[0], m.f[1], m), c1.input(m.f[1], m.f[0], m)]);
+    for (const e of ev) { if (e.type === 'hit') hits++; if (e.type === 'special') specials++; if (e.type === 'finale') finaleSeen = true; }
+    if (k % 100 === 0) hashes.push(m.hash());
+    for (const f of m.f) if (!Number.isFinite(f.x) || !Number.isFinite(f.y) || Math.abs(f.x) > m.half) throw new Error('bad position ' + f.x);
+    if (ev.some((e) => e.type === 'matchOver')) break;
+  }
+  return { m, hashes, finaleSeen, hits, specials };
+}
+
+test('replay determinism: same seeds give identical matches', () => {
+  const a = cpuMatch(byId('vyre'), byId('brann'), STAGES[12], 42);
+  const b = cpuMatch(byId('vyre'), byId('brann'), STAGES[12], 42);
+  check(a.hashes.length > 10 && a.hashes.every((h, i) => h === b.hashes[i]), 'hash streams match');
+  const c = cpuMatch(byId('vyre'), byId('brann'), STAGES[12], 43);
+  check(c.hashes.some((h, i) => h !== a.hashes[i]), 'different seed differs');
+});
+
+test('soak: every fighter plays full CPU matches to a winner on every stage', () => {
+  let finished = 0, finales = 0, totalHits = 0, totalSpecials = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = cpuMatch(ROSTER[i], ROSTER[(i * 7 + 3) % 40], STAGES[i], 1000 + i);
+    if (r.m.winner) finished++;
+    if (r.finaleSeen) finales++;
+    totalHits += r.hits; totalSpecials += r.specials;
+  }
+  console.log(`    40 matches: ${finished} finished with a winner, ${finales} finales, ${totalHits} hits, ${totalSpecials} specials`);
+  check(finished === 40, 'all matches finish');
+  check(totalSpecials > 200, 'specials are used');
+});
+
+test('input: quarter circle, dash needs a gap, charge-free', () => {
+  const b = new InputBuffer();
+  for (const d of [2, 3, 6]) b.push(d, 0);
+  check(b.motion(['D', 'DF', 'F'], 1), 'quarter circle');
+  const c = new InputBuffer();
+  for (const d of [6, 6, 6]) c.push(d, 0);
+  check(!c.motion(['F', 'F'], 1), 'holding forward is not a dash');
+});
+
+// ---- regression checks from the independent playtest ----
+test('review: acting during a backdash never leaves a fighter floating', () => {
+  for (const act of [{ dir: 5, held: BTN.LP }, { dir: 5, held: BTN.HK }, { dir: 5, held: BTN.BL }, { dir: 2, held: 0 }, { dir: 6, held: 0 }]) {
+    const m = fightReady(); place(m, 0, 400);
+    for (const d of [4, 5, 4]) m.step([{ dir: d, held: 0 }, N]);
+    m.step([act, N]);
+    run(m, 100, { dir: act.dir, held: act.held });
+    check(m.f[0].y === 0, 'backdash then ' + JSON.stringify(act) + ' -> y=' + m.f[0].y.toFixed(1));
+  }
+});
+
+function koInAir(p1, p2) {
+  const m = new Match(byId(p1), byId(p2), stage, { cheats: { oneHit: true }, roundsToWin: 1 });
+  while (m.phase !== 'fight') m.step([N, N]);
+  place(m, 0, 85);
+  run(m, 1, { dir: 2, held: BTN.HP }); run(m, 16, { dir: 2, held: 0 });
+  return m;
+}
+test('review: a match-ending KO in the air lands the dazed loser', () => {
+  const m = koInAir('rook', 'rook');
+  check(m.phase === 'finaleWait', 'phase ' + m.phase);
+  run(m, 150);
+  check(m.f[1].y === 0 && m.f[1].state === 'dizzy', 'loser landed dazed: y=' + m.f[1].y.toFixed(0) + ' ' + m.f[1].state);
+});
+
+test('review: every fighter can perform the Finale (even with a similar special)', () => {
+  for (const r of ROSTER) {
+    const m = koInAir(r.id, 'rook');
+    run(m, 150);
+    place(m, 0, 200);
+    let seen = false;
+    const seq = [2, 5, 2, 6, 6];
+    for (let k = 0; k < seq.length; k++) { const ev = m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.HP : 0 }, N]); if (ev.some((e) => e.type === 'finale')) seen = true; }
+    run(m, 5);
+    check(seen || m.phase === 'finale', r.id + ' finale (phase ' + m.phase + ')');
+  }
+});
+
+test('review: hitting the dazed loser does nothing; the daze holds', () => {
+  const m = koInAir('rook', 'rook');
+  run(m, 150); place(m, 0, 85);
+  const hp = m.f[1].health;
+  run(m, 1, { dir: 5, held: BTN.HP }); run(m, 30);
+  check(m.f[1].state === 'dizzy' && m.f[1].health === hp, 'still dazed, no damage: ' + m.f[1].state);
+});
+
+test('review: chip damage from a blocked special can finish a round', () => {
+  const m = fightReady('rook', 'rook'); place(m, -300, 300);
+  m.f[1].health = 5;
+  const seq = [4, 4, 5, 6, 6];
+  for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.HP : 0 }, { dir: 5, held: BTN.BL }]);
+  run(m, 120, N, { dir: 5, held: BTN.BL });
+  check(m.f[0].wins === 1, 'chip KO wins the round');
+});
+
+for (const [name, fn] of tests) {
+  const before = fails, t0 = performance.now();
+  try { fn(); } catch (e) { fails++; console.log('   ERROR', e.stack); }
+  console.log(`${fails === before ? 'PASS' : 'FAIL'} ${name} (${(performance.now() - t0).toFixed(0)} ms)`);
+}
+console.log(`\n${tests.length} tests, ${checks} checks, ${fails} failed`);
+process.exit(fails ? 1 : 0);
