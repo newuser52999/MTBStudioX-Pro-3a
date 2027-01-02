@@ -36,17 +36,20 @@ export class GameView {
   clear() {
     if (this.stage) this.stage.dispose();
     if (this.fx) this.fx.clear();
-    for (const m of this.models || []) this.scene.remove(m.group);
+    for (const m of this.modelMap?.values() || this.models || []) this.scene.remove(m.group);
     this.scene.fog = null; this.stage = null; this.models = []; this.ghosts = [];
   }
   startMatch(match, opts = {}) {
     this.clear();
     this.match = match; this.opts = opts;
     this.stage = new StageView(this.scene, match.stage, { dark: match.cheats.darkStage });
-    this.models = match.f.map((f) => new FighterModel(f.data, { bigHead: match.cheats.bigHeads }));
-    for (const m of this.models) this.scene.add(m.group);
+    // One model per fighter (four in a tag-team match); only the two active fighters are shown.
+    const all = match.team ? match.team.flat() : match.f;
+    this.modelMap = new Map(all.map((f) => [f, new FighterModel(f.data, { bigHead: match.cheats.bigHeads })]));
+    for (const m of this.modelMap.values()) this.scene.add(m.group);
+    this.models = match.f.map((f) => this.modelMap.get(f));
     this.fx = new Fx(this.scene);
-    this.ghosts = match.cheats.shadowTrails ? this.models.map((m, i) => this.makeGhosts(match.f[i].data)) : [];
+    this.ghosts = match.cheats.shadowTrails && !match.team ? this.models.map((m, i) => this.makeGhosts(match.f[i].data)) : [];
     this.cam.x = 0; this.cam.z = 9;
     return this.stage.layerCount;
   }
@@ -79,6 +82,13 @@ export class GameView {
         case 'announce': hud.announce(e.text, e.delay); if (!e.delay) audio.say(e.text); else setTimeout(() => audio.say(e.text), e.delay * 10); break;
         case 'stageEvent': this.stage.event(e.name, { thunder: () => audio.play('thunder'), rumble: () => audio.play('rumble'), crowd: () => audio.play('crowd') }); hud.stageEvent(e.name); break;
         case 'finale': { const v = m.f[1 - e.side]; this.finaleT = 0; this.cam.focus = v; setTimeout(() => { this.fx.finale(v.x, e.color); audio.play('finale'); this.cam.shake = 0.35; this.finaleHide = v.side; }, 900); break; }
+        case 'superFlash': this.superDim = e.ult ? 1.2 : 0.9; this.cam.focus = m.f[e.side]; this.focusT = e.ult ? 0.55 : 0.4; this.fx.exAura(m.f[e.side], e.color); this.fx.flashLight(new THREE.Vector3(m.f[e.side].x * U, 1.2, 0.5), e.color, 12, 0.5); audio.play('super', { ult: e.ult }); hud.flashText(e.ult ? 'ULTIMATE' : 'SUPER', e.side); break;
+        case 'ultimate': this.cam.focus = m.f[1 - e.side]; this.focusT = 2.0; this.fx.finale(e.x, e.color); audio.play('finale'); break;
+        case 'ultimateEnd': this.cam.focus = null; break;
+        case 'tag': this.fx.puff(m.f[e.side].x, m.f[e.side].data.look.glow); audio.play('whoosh'); hud.flashText(e.name + ' IN', e.side); hud.setup(m); break;
+        case 'superJump': this.fx.dust(m.f[e.side].x, true); audio.play('whoosh'); break;
+        case 'airDash': audio.play('whoosh'); break;
+        case 'pushblock': this.fx.block({ x: e.x, y: 110 }); audio.play('block'); hud.flashText('PUSH', e.side); break;
         case 'roundStart': this.finaleHide = null; this.cam.focus = null; for (const g of this.models) g.group.visible = true; break;
         default: break;
       }
@@ -86,9 +96,11 @@ export class GameView {
   }
   frame(dt) {
     const m = this.match; if (!m) return;
+    this.models = m.f.map((f) => this.modelMap.get(f));
+    for (const [f, mdl] of this.modelMap) if (!m.f.includes(f)) mdl.group.visible = false;
     for (let i = 0; i < 2; i++) {
       const f = m.f[i], model = this.models[i];
-      model.update(f, dt, { charged: f.meter >= 500 });
+      model.update(f, dt, { charged: f.meter >= 1000 });
       if (this.finaleHide === i) { model.group.scale.multiplyScalar(0.92); model.group.position.y += 0.02; if (model.group.scale.x < 0.02) model.group.visible = false; }
       else model.group.scale.setScalar(1);
       const gh = this.ghosts[i];
@@ -102,6 +114,8 @@ export class GameView {
     const [a, b] = m.f, sep = Math.abs(a.x - b.x) * U;
     let tx = (a.x + b.x) / 2 * U, tz = Math.max(6.2, Math.min(12.5, 4.6 + sep * 0.95)), ty = 1.25 + Math.max(a.y, b.y) * U * 0.35;
     if (this.cam.focus && m.phase === 'matchEnd' && m.phaseT > 60) this.cam.focus = m.winner; // show the winner's victory
+    if (this.focusT > 0) { this.focusT -= dt; if (this.focusT <= 0 && !m.cine && m.phase === 'fight') this.cam.focus = null; }
+    if (this.superDim > 0) { this.superDim = Math.max(0, this.superDim - dt * 1.6); this.renderer.toneMappingExposure = 1.25 * (1 - Math.min(0.65, this.superDim * 0.6)); }
     if (this.cam.focus) { tx = this.cam.focus.x * U; tz = 5.2; ty = 1.2; }
     const halfView = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * tz * this.camera.aspect;
     const lim = m.half * U - halfView + 0.2;

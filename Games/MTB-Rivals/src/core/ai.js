@@ -66,7 +66,15 @@ export class CpuPlayer {
       this.plan = dist > 500 ? (x < 0.5 ? 'zone' : 'approach') : dist > 200 ? (x < 0.35 ? 'approach' : x < 0.6 ? 'zone' : x < 0.8 ? 'jumpIn' : 'wait') : (x < 0.5 ? 'pressure' : x < 0.7 ? 'throw' : x < 0.85 ? 'back' : 'special');
       this.planT = 20 + Math.floor(r() * 40);
     }
+    if (match.teamMode && me.health < me.maxHealth * 0.35 && match.partner(me.side)?.health > me.health && r() < 0.01 * lvl) return { dir: 5, held: BTN.RUN | BTN.BL };
     const sps = me.data.specials;
+    // Supers: spend meter when close (Ultimate at 3 bars, Super at 1+), more often on higher levels.
+    if (dist < 260 && me.meter >= 1000 && r() < 0.012 * lvl && !match.cine) {
+      const kick = me.meter >= 3000 && r() < 0.6;
+      for (const s of ['D', 'DF', 'F', 'N', 'D', 'DF', 'F']) this.script.push({ dir: abs(REL[s], f), held: 0, n: 2 });
+      this.script.push({ dir: abs(6, f), held: kick ? BTN.HK : BTN.HP, n: 2 }, { dir: 5, held: 0, n: 2 });
+      return { dir: 5, held: 0 };
+    }
     const pick = (kinds) => { const c = sps.filter((s) => kinds.includes(s.kind) && !s.air); return c.length ? c[Math.floor(r() * c.length)] : null; };
     switch (this.plan) {
       case 'zone': {

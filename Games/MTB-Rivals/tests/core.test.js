@@ -137,6 +137,16 @@ function cpuMatch(a, b, st, seed, lvl = 4, frames = 60 * FPS * 4) {
   return { m, hashes, finaleSeen, hits, specials };
 }
 
+test('tag teams: 10 CPU team matches finish with a winner', () => {
+  let done = 0;
+  for (let i = 0; i < 10; i++) {
+    const m = new Match(ROSTER[i], ROSTER[i + 10], STAGES[i], { partners: [ROSTER[i + 20], ROSTER[i + 30]] });
+    const c0 = new CpuPlayer(4, i + 1), c1 = new CpuPlayer(4, i + 99);
+    for (let k = 0; k < 60 * FPS * 6; k++) { const ev = m.step([c0.input(m.f[0], m.f[1], m), c1.input(m.f[1], m.f[0], m)]); if (ev.some((e) => e.type === 'matchOver')) { done++; break; } }
+  }
+  check(done === 10, 'team matches finished: ' + done);
+});
+
 test('replay determinism: same seeds give identical matches', () => {
   const a = cpuMatch(byId('vyre'), byId('brann'), STAGES[12], 42);
   const b = cpuMatch(byId('vyre'), byId('brann'), STAGES[12], 42);
@@ -286,6 +296,97 @@ test('review 2: random-input fuzz: nobody floats, nothing breaks (200 matches)',
     }
   }
   check(bad === 0, 'fighters stuck in the air: ' + bad);
+});
+
+// ---- style upgrade: supers, ultimate, super jump + air combos, air dash, pushblock ----
+const motion = (m, dirs, btn, p2 = N) => { for (let k = 0; k < dirs.length; k++) m.step([{ dir: dirs[k], held: k === dirs.length - 1 ? btn : 0 }, p2]); };
+test('supers: DF DF + punch costs 1 bar and hits several times; without meter it does not fire', () => {
+  for (const id of ['rook', 'ixel']) {
+    const m = fightReady(id, 'gorm'); place(m, -150, 150);
+    m.f[0].meter = 1000; const hp = m.f[1].health;
+    let flash = 0, hits = 0;
+    const seq = [2, 3, 6, 5, 2, 3, 6];
+    for (let k = 0; k < seq.length; k++) { const ev = m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.HP : 0 }, N]); if (ev.some((e) => e.type === 'superFlash')) flash++; }
+    for (let k = 0; k < 250; k++) { const ev = m.step([N, N]); hits += ev.filter((e) => e.type === 'hit').length; if (ev.some((e) => e.type === 'superFlash')) flash++; }
+    check(flash === 1 && m.f[0].meter < 1000, id + ': super fired and used a bar');
+    check(hits >= 4 && m.f[1].health < hp - 150, id + ': multi-hit super (' + hits + ' hits, ' + (hp - m.f[1].health).toFixed(0) + ' dmg)');
+  }
+  const m = fightReady('ixel', 'gorm'); place(m, -300, 300); m.f[0].meter = 0;
+  let flash = false;
+  for (const d of [2, 3, 6, 5, 2, 3, 6]) if (m.step([{ dir: d, held: d === 6 ? BTN.LP : 0 }, N]).some((e) => e.type === 'superFlash')) flash = true;
+  check(!flash, 'no meter: no super');
+});
+
+test('ultimate: DF DF + kick at 3 bars plays a cinematic for ~360 damage, then play resumes', () => {
+  const m = fightReady('brann', 'rook'); place(m, -120, 120);
+  m.f[0].meter = 3000; const hp = m.f[1].health;
+  let ult = false, end = false;
+  const seq = [2, 3, 6, 5, 2, 3, 6];
+  for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.HK : 0 }, N]);
+  for (let k = 0; k < 400; k++) { const ev = m.step([N, N]); if (ev.some((e) => e.type === 'ultimate')) ult = true; if (ev.some((e) => e.type === 'ultimateEnd')) end = true; }
+  check(ult && end, 'ultimate started and ended');
+  const dealt = hp - m.f[1].health;
+  check(dealt > 300 && dealt < 600, 'ultimate damage ' + dealt.toFixed(0));
+  check(m.f[0].meter < 1000 && m.f[0].actionable && !m.cine, 'meter spent, attacker free again');
+});
+
+test('air combos: launcher + up = super jump, then up to 4 chained air attacks', () => {
+  const m = fightReady('rook', 'gorm'); place(m, 0, 85);
+  run(m, 1, { dir: 2, held: BTN.HP }); run(m, 14, { dir: 2, held: 0 });
+  check(m.f[1].state === 'juggle', 'launched');
+  let sj = false;
+  for (let k = 0; k < 20 && !sj; k++) if (m.step([{ dir: 8, held: 0 }, N]).some((e) => e.type === 'superJump')) sj = true;
+  check(sj, 'super jump');
+  let airHits = 0;
+  for (let k = 0; k < 90; k++) {
+    const btn = [BTN.LP, BTN.LK, BTN.HP, BTN.HK][Math.floor(k / 8) % 4];
+    const ev = m.step([{ dir: 5, held: k % 8 === 0 ? btn : 0 }, N]);
+    airHits += ev.filter((e) => e.type === 'hit' && e.side === 1).length;
+  }
+  run(m, 150);
+  check(airHits >= 2, 'air combo hits: ' + airHits);
+  check(m.f[0].y === 0 && m.f[1].y === 0, 'both land');
+});
+
+test('air dash: ninjas and mystics only, once per jump', () => {
+  for (const [id, can] of [['kaida', true], ['rook', false]]) {
+    const m = fightReady(id, 'gorm'); place(m, -400, 400);
+    m.step([{ dir: 8, held: 0 }, N]); run(m, 12);
+    let dash = 0;
+    for (const d of [6, 5, 6, 5, 6, 5, 6]) if (m.step([{ dir: d, held: 0 }, N]).some((e) => e.type === 'airDash')) dash++;
+    check(dash === (can ? 1 : 0), id + ' air dashes: ' + dash);
+    run(m, 120); check(m.f[0].y === 0, id + ' lands');
+  }
+});
+
+test('pushblock: LP+HP while blocking pushes the attacker away', () => {
+  const m = fightReady(); place(m, 0, 85);
+  run(m, 1, { dir: 5, held: BTN.LP }, { dir: 5, held: BTN.BL });
+  let pushed = false;
+  for (let k = 0; k < 8 && m.f[1].state !== 'blockstun'; k++) m.step([N, { dir: 5, held: BTN.BL }]);
+  check(m.f[1].state === 'blockstun', 'blocking the jab');
+  for (let k = 0; k < 6 && !pushed; k++) if (m.step([N, { dir: 5, held: BTN.BL | (k > 0 ? BTN.LP | BTN.HP : 0) }]).some((e) => e.type === 'pushblock')) pushed = true;
+  run(m, 20, N, { dir: 5, held: BTN.BL });
+  check(pushed && Math.abs(m.f[1].x - m.f[0].x) > 130, 'pushed apart to ' + Math.abs(m.f[1].x - m.f[0].x).toFixed(0));
+});
+
+test('tag teams: Run+Block tags the partner in; a KO brings the partner in; the round ends when both are down', () => {
+  const m = new Match(byId('vyre'), byId('rook'), stage, { partners: [byId('brann'), byId('gorm')] });
+  while (m.phase !== 'fight') m.step([N, N]);
+  place(m, -300, 300);
+  let tag = false;
+  for (let k = 0; k < 3; k++) if (m.step([{ dir: 5, held: BTN.RUN | BTN.BL }, N]).some((e) => e.type === 'tag')) tag = true;
+  check(tag && m.f[0].data.id === 'brann', 'BRANN tagged in: ' + m.f[0].data.id);
+  run(m, 60);
+  check(m.f[0].y === 0 && m.f[0].actionable, 'partner landed and can act');
+  m.f[1].health = 1; place(m, 0, 85);
+  run(m, 1, { dir: 5, held: BTN.LP }); run(m, 30);
+  check(m.f[1].data.id === 'gorm' && m.phase === 'fight' && m.f[0].wins === 0, 'KO brings GORM in, round goes on');
+  m.f[1].health = 1; place(m, 0, 85);
+  run(m, 1, { dir: 5, held: BTN.LP }); run(m, 30);
+  check(m.f[0].wins === 1, 'both rivals down: round won');
+  const bench = m.partner(0);
+  check(!!bench && bench.health > 0, 'bench fighter kept');
 });
 
 for (const [name, fn] of tests) {

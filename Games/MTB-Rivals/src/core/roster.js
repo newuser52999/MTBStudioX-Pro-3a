@@ -1,7 +1,7 @@
 // 40 original fighters. Add your own by appending an entry: the engine, menus and tests pick it up.
 // look: body shape + colours + features the 3D model builder understands.
 // specials: names from SPECIALS (moves.js) with optional tuning.
-import { compileSpecial } from './moves.js';
+import { compileSpecial, makeSupers } from './moves.js';
 
 export const ARCHETYPES = {
   striker:  { walk: 4.2, back: 3.4, health: 1000, dmg: 1.0, chains: 'striker',  jump: 24 },
@@ -100,5 +100,8 @@ export const ROSTER = [
 export function buildFighterData(entry) {
   const a = ARCHETYPES[entry.arch];
   if (!a) throw new Error('unknown archetype ' + entry.arch);
-  return { ...entry, stats: a, specials: entry.specials.map(([n, p]) => compileSpecial(n, p)) };
+  const d = { ...entry, stats: a, specials: entry.specials.map(([n, p]) => compileSpecial(n, p)) };
+  d.supers = makeSupers(d);
+  d.airDash = entry.arch === 'ninja' || entry.arch === 'mystic';
+  return d;
 }

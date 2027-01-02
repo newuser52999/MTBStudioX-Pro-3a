@@ -67,7 +67,7 @@ const code = ['down', 'up', 'left', 'right', 'bl', 'bl', 'run'];
 let codeIdx = 0;
 const Menu = {
   cls: 'menu', i: 0,
-  items() { return ['ARCADE', 'VERSUS', 'TRAINING', 'HOW TO PLAY', 'OPTIONS', ...(cheatsUnlocked ? ['CHEATS'] : [])]; },
+  items() { return ['ARCADE', 'VERSUS', 'TEAM BATTLE', 'TRAINING', 'HOW TO PLAY', 'OPTIONS', ...(cheatsUnlocked ? ['CHEATS'] : [])]; },
   build(root) {
     const it = this.items();
     root.appendChild(el(`<div class="panel left"><h1 class="logo">MTB <span>RIVALS</span></h1><ul>${it.map((t, k) => `<li class="${k === this.i ? 'sel' : ''}" data-k="${k}">${t}</li>`).join('')}</ul>
@@ -88,6 +88,7 @@ const Menu = {
       const t = it[this.i];
       if (t === 'ARCADE') { mode = 'arcade'; setScreen(Select(1)); }
       if (t === 'VERSUS') { mode = 'versus'; setScreen(Select(2)); }
+      if (t === 'TEAM BATTLE') { mode = 'team'; setScreen(Select(2, 2)); }
       if (t === 'TRAINING') { mode = 'training'; setScreen(Select(2)); }
       if (t === 'OPTIONS') setScreen(Options);
       if (t === 'CHEATS') setScreen(Cheats);
@@ -96,18 +97,18 @@ const Menu = {
   },
 };
 
-function Select(players) {
+function Select(players, per = 1) {
   return {
-    cls: 'select', cur: [0, 39], picked: [null, null], turn: 0,
+    cls: 'select', cur: [0, 39], picks: [], turn: 0,
     build(root) {
       const p = this.turn, c = ROSTER[this.cur[p]];
       const d = buildFighterData(c), arch = ARCHETYPES[c.arch];
       root.appendChild(el(`<div class="selwrap">
-        <h2>${p === 0 ? 'PLAYER 1' : mode === 'versus' && opts.p2 === 'human' ? 'PLAYER 2' : 'CHOOSE OPPONENT'} · SELECT YOUR FIGHTER</h2>
-        <div class="grid">${ROSTER.map((r, k) => `<div class="cell ${k === this.cur[p] ? 'on p' + p : ''} ${this.picked[0] === k ? 'pk0' : ''}" data-k="${k}" style="--g:#${r.look.glow.toString(16).padStart(6, '0')}"><img src="${portraits[r.id] || ''}" alt=""><span>${r.name}</span></div>`).join('')}</div>
+        <h2>${p === 0 ? 'PLAYER 1' : (mode === 'versus' || mode === 'team') && opts.p2 === 'human' ? 'PLAYER 2' : 'CHOOSE OPPONENT'} · ${per > 1 ? 'PICK FIGHTER ' + ((this.picks.length % per) + 1) + ' OF ' + per : 'SELECT YOUR FIGHTER'}</h2>
+        <div class="grid">${ROSTER.map((r, k) => `<div class="cell ${k === this.cur[p] ? 'on p' + p : ''} ${this.picks.includes(k) ? 'pk0' : ''}" data-k="${k}" style="--g:#${r.look.glow.toString(16).padStart(6, '0')}"><img src="${portraits[r.id] || ''}" alt=""><span>${r.name}</span></div>`).join('')}</div>
         <div class="info"><img src="${portraits[c.id] || ''}" alt=""><div><h3>${c.name}</h3><h4>${c.title} · ${c.arch.toUpperCase()}</h4>
           <p>Health ${arch.health} · Speed ${arch.walk} · Power ×${arch.dmg}</p>
-          <ul>${d.specials.map((s) => `<li><b>${SPECIAL_NAMES[s.name]}</b> ${moveText(s)}</li>`).join('')}<li><b>Finale</b> ↓↓→ + HP (after winning)</li></ul></div></div>
+          <ul>${d.specials.map((s) => `<li><b>${SPECIAL_NAMES[s.name]}</b> ${moveText(s)}</li>`).join('')}<li><b>Super</b> ↓↘→ ↓↘→ + punch (1 bar)</li><li><b>Ultimate</b> ↓↘→ ↓↘→ + kick (3 bars)</li><li><b>Finale</b> ↓↓→ + HP (after winning)</li></ul></div></div>
         <p class="hint">Move: arrows / WASD · Pick: U or Enter · Back: I or Esc</p></div>`));
       root.querySelectorAll('.cell').forEach((cell) => cell.addEventListener('click', () => { if (this.cur[p] === +cell.dataset.k) this.input('ok'); else { this.cur[p] = +cell.dataset.k; setScreen(this); } }));
     },
@@ -115,19 +116,21 @@ function Select(players) {
       const p = this.turn;
       const move = (dx, dy) => { let k = this.cur[p]; k = (k + dx + 40) % 40; if (dy) k = (k + dy * 8 + 40) % 40; this.cur[p] = k; audio.play('ui', { f: 520 }); setScreen(this); };
       if (a === 'left') move(-1, 0); if (a === 'right') move(1, 0); if (a === 'up') move(0, -1); if (a === 'down') move(0, 1);
-      if (a === 'back') { if (this.turn === 1) { this.turn = 0; this.picked[0] = null; setScreen(this); } else setScreen(Menu); }
+      if (a === 'back') { if (this.picks.length) { this.picks.pop(); this.turn = this.picks.length < per ? 0 : 1; setScreen(this); } else setScreen(Menu); }
       if (a === 'ok') {
         audio.play('select'); audio.say(ROSTER[this.cur[p]].name);
-        this.picked[p] = this.cur[p];
-        if (players === 2 && this.turn === 0) { this.turn = 1; setScreen(this); return; }
-        if (mode === 'arcade') startArcade(ROSTER[this.picked[0]]);
-        else setScreen(StageSelect(ROSTER[this.picked[0]], ROSTER[this.picked[1]]));
+        this.picks.push(this.cur[p]);
+        if (this.picks.length < players * per) { this.turn = this.picks.length < per ? 0 : 1; setScreen(this); return; }
+        const P = this.picks.map((k) => ROSTER[k]);
+        if (mode === 'arcade') startArcade(P[0]);
+        else if (per > 1) setScreen(StageSelect(P[0], P[per], [P[1], P[per + 1]]));
+        else setScreen(StageSelect(P[0], P[1]));
       }
     },
   };
 }
 
-function StageSelect(a, b) {
+function StageSelect(a, b, partners) {
   return {
     cls: 'select', cur: cheats.randomStage ? Math.floor(Math.random() * 40) : 0,
     build(root) {
@@ -141,8 +144,8 @@ function StageSelect(a, b) {
     input(act) {
       const move = (d) => { this.cur = (this.cur + d + 40) % 40; audio.play('ui', { f: 520 }); setScreen(this); };
       if (act === 'left') move(-1); if (act === 'right') move(1); if (act === 'up') move(-8); if (act === 'down') move(8);
-      if (act === 'back') setScreen(Select(2));
-      if (act === 'ok') { audio.play('select'); startFight(a, b, STAGES[this.cur], { p2Human: mode === 'versus' && opts.p2 === 'human', training: mode === 'training' }); }
+      if (act === 'back') setScreen(partners ? Select(2, 2) : Select(2));
+      if (act === 'ok') { audio.play('select'); startFight(a, b, STAGES[this.cur], { p2Human: (mode === 'versus' || mode === 'team') && opts.p2 === 'human', training: mode === 'training', partners }); }
     },
   };
 }
@@ -204,7 +207,10 @@ const HowTo = {
       <li>↓ + High punch is an uppercut launcher: juggle after it. ↓ + High kick sweeps.</li>
       <li>Chains: press buttons in rhythm (for example LP, LP, HP), then cancel into a special when it connects.</li>
       <li>Throw: → or ← + LP up close. Escape a throw by pressing LP as you are grabbed.</li>
-      <li>Surge: with half a meter, hold Block while doing a special for a stronger version.</li>
+      <li>Meter: 3 bars. Surge (half a bar): hold Block while doing a special. Super (1 bar): ↓↘→ ↓↘→ + punch. Ultimate (3 bars): ↓↘→ ↓↘→ + kick, a cinematic finisher.</li>
+      <li>Air combos: after an uppercut hits, press ↑ to super-jump after your rival and chain up to 4 air attacks. Ninja and mystic fighters can air-dash: → → in the air.</li>
+      <li>Pushblock: press LP + HP while blocking to shove the attacker away.</li>
+      <li>Team Battle (2v2): press Run + Block together to tag your partner in. A benched fighter slowly recovers some health. A round ends when both fighters on a team are down.</li>
       <li>Run: hold Run and forward. Backdash: tap ← ←.</li>
       <li>Win the match, then enter ↓ ↓ → + HP while your rival is dazed for a Finale.</li>
       <li>Pause: Esc or Start. Every realm changes during the fight; some changes affect movement.</li></ul>
@@ -217,7 +223,8 @@ const HowTo = {
 function startFight(a, b, stage, o = {}) {
   attract = null;
   const st = cheats.randomStage ? STAGES[Math.floor(Math.random() * 40)] : stage;
-  match = new Match(a, b, st, { cheats, roundsToWin: o.training ? 99 : opts.rounds, training: o.training });
+  match = new Match(a, b, st, { cheats, roundsToWin: o.training ? 99 : opts.rounds, training: o.training, partners: o.partners });
+  match.partnersEntries = o.partners;
   cpu = [null, o.p2Human || o.training ? null : new CpuPlayer(o.level ?? opts.difficulty, (Math.random() * 1e9) | 0)];
   match.p2Human = o.p2Human; match.isTraining = o.training;
   const layers = view.startMatch(match);
@@ -265,21 +272,21 @@ function endFight() {
       input(a) { if (a === 'back') { ladder = null; setScreen(Menu); return; } if (a === 'up' || a === 'down') { this.i ^= 1; setScreen(this); } if (a === 'ok') { if (this.i === 0) showLadder(); else { ladder = null; setScreen(Menu); } void L; } } });
     return;
   }
-  const again = { a: match.f[0].data, b: match.f[1].data, stage: match.stage, p2Human: match.p2Human, training: match.isTraining };
+  const again = { a: match.team ? match.team[0][0].data : match.f[0].data, b: match.team ? match.team[1][0].data : match.f[1].data, stage: match.stage, p2Human: match.p2Human, training: match.isTraining, partners: match.partnersEntries };
   match = null; startAttract();
   setScreen({ cls: 'menu', i: 0, build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">${w ? w.data.name : 'DRAW'} <span>${w ? 'WINS' : ''}</span></h1><ul>${['REMATCH', 'CHARACTER SELECT', 'MAIN MENU'].map((t, k) => `<li class="${k === this.i ? 'sel' : ''}">${t}</li>`).join('')}</ul></div>`)); },
-    input(a) { if (a === 'back') { setScreen(Menu); return; } if (a === 'up') this.i = (this.i + 2) % 3; if (a === 'down') this.i = (this.i + 1) % 3; if (a === 'ok') { if (this.i === 0) { startFight(ROSTER.find((r) => r.id === again.a.id), ROSTER.find((r) => r.id === again.b.id), again.stage, again); return; } if (this.i === 1) { setScreen(Select(2)); return; } setScreen(Menu); return; } setScreen(this); } });
+    input(a) { if (a === 'back') { setScreen(Menu); return; } if (a === 'up') this.i = (this.i + 2) % 3; if (a === 'down') this.i = (this.i + 1) % 3; if (a === 'ok') { if (this.i === 0) { startFight(ROSTER.find((r) => r.id === again.a.id), ROSTER.find((r) => r.id === again.b.id), again.stage, again); return; } if (this.i === 1) { setScreen(again.partners ? Select(2, 2) : Select(2)); return; } setScreen(Menu); return; } setScreen(this); } });
 }
 function pause() {
   if (!match) return;
   paused = true; audio.stopMusic(); hud.show(false); controls.showTouch(false);
   const me = match.f[0].data;
   setScreen({ cls: 'menu', usesPause: true, i: 0, build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">PAUSED</h1><ul>${['RESUME', 'RESTART', 'QUIT'].map((t, k) => `<li class="${k === this.i ? 'sel' : ''}">${t}</li>`).join('')}</ul>
-      <div class="moves"><h3>${me.name} · MOVES</h3>${me.specials.map((s) => `<p><b>${SPECIAL_NAMES[s.name]}</b> ${moveText(s)}</p>`).join('')}<p><b>Uppercut</b> ↓ + HP</p><p><b>Sweep</b> ↓ + HK</p><p><b>Throw</b> → + LP close</p><p><b>Finale</b> ↓↓→ + HP</p></div></div>`)); },
+      <div class="moves"><h3>${me.name} · MOVES</h3>${me.specials.map((s) => `<p><b>${SPECIAL_NAMES[s.name]}</b> ${moveText(s)}</p>`).join('')}<p><b>Uppercut</b> ↓ + HP</p><p><b>Sweep</b> ↓ + HK</p><p><b>Throw</b> → + LP close</p><p><b>Super</b> ↓↘→↓↘→ + P</p><p><b>Ultimate</b> ↓↘→↓↘→ + K</p><p><b>Super jump</b> ↑ after an uppercut hits</p><p><b>Pushblock</b> LP+HP while blocking</p><p><b>Finale</b> ↓↓→ + HP</p></div></div>`)); },
     input(a) {
       if (a === 'up') this.i = (this.i + 2) % 3; if (a === 'down') this.i = (this.i + 1) % 3;
       if (a === 'back' || a === 'pause' || (a === 'ok' && this.i === 0)) { paused = false; hud.show(true); controls.showTouch(true); audio.startMusic(match.stage.theme, match.stage.id.length * 97); setScreen({ cls: 'fight', usesPause: true, build() {}, input(x) { if (x === 'pause') pause(); } }); return; }
-      if (a === 'ok' && this.i === 1) { const m = match; startFight(ROSTER.find((r) => r.id === m.f[0].data.id), ROSTER.find((r) => r.id === m.f[1].data.id), m.stage, { p2Human: m.p2Human, training: m.isTraining }); return; }
+      if (a === 'ok' && this.i === 1) { const m = match; const lead = (i) => (m.team ? m.team[i][0] : m.f[i]).data.id; startFight(ROSTER.find((r) => r.id === lead(0)), ROSTER.find((r) => r.id === lead(1)), m.stage, { p2Human: m.p2Human, training: m.isTraining, partners: m.partnersEntries }); return; }
       if (a === 'ok' && this.i === 2) { hud.show(false); controls.showTouch(false); match = null; ladder = null; startAttract(); setScreen(Menu); return; }
       setScreen(this);
     } });

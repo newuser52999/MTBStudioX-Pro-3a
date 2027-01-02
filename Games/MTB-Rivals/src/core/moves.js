@@ -76,3 +76,17 @@ export function compileSpecial(name, params) {
   m.name = name;
   return m;
 }
+
+// ---- Supers (3-level meter): down-forward twice + punch = Super (1 bar), + kick = Ultimate (3 bars) ----
+export const METER_MAX = 3000, BAR = 1000, SUPER_IN = ['D', 'F', 'D', 'F'];
+export function makeSupers(data) {
+  const sig = data.specials[0], color = data.look.glow;
+  const superMove = sig.kind === 'projectile'
+    ? { kind: 'superBeam', name: 'super', anim: 'cast', startup: 10, active: 50, recovery: 34,
+        proj: { speed: 15, dmg: 42, w: 170, h: 100, y: 115, color, life: 160, hitstun: 22, push: 5, count: 1, hits: 6, every: 6, beam: true, super: true } }
+    : { kind: 'superRush', name: 'super', anim: 'dashStrike', startup: 8, active: 40, recovery: 32, vx: 17, hits: 8, dmg: 36, hit: 'mid',
+        box: { x: 10, y: 40, w: 125, h: 150 }, hitstun: 20, push: 3, launchLast: { vx: 3, vy: 24 } };
+  const ultimate = { kind: 'ultimate', name: 'ultimate', anim: 'dashStrike', startup: 10, active: 22, recovery: 40, vx: 21, dmg: 50, hit: 'mid',
+    box: { x: 10, y: 40, w: 115, h: 150 }, hitstun: 40, push: 0, cine: 190, cineDmg: 360, cineHits: 10 };
+  return { superMove, ultimate };
+}

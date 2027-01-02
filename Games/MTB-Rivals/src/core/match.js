@@ -3,7 +3,7 @@
 import { Fighter } from './fighter.js';
 import { buildFighterData } from './roster.js';
 import { STAGE_WIDTH, GAMEPLAY_EVENTS } from './stages.js';
-import { FINALE } from './moves.js';
+import { FINALE, METER_MAX } from './moves.js';
 
 export const FPS = 100, ROUND_SECONDS = 99, MAX_SEPARATION = 1050;
 
@@ -21,6 +21,9 @@ export class Match {
     this.cheats = { ...DEFAULT_CHEATS, ...(opts.cheats || {}) };
     this.roundsToWin = opts.roundsToWin ?? 2;
     this.f = [new Fighter(buildFighterData(p1Entry), 0), new Fighter(buildFighterData(p2Entry), 1)];
+    // Tag teams (2v2): opts.partners = [p1Partner, p2Partner]. m.f always holds the two active fighters.
+    this.teamMode = !!opts.partners;
+    this.team = this.teamMode ? [[this.f[0], new Fighter(buildFighterData(opts.partners[0]), 0)], [this.f[1], new Fighter(buildFighterData(opts.partners[1]), 1)]] : null;
     this.frame = 0; this.round = 0; this.events = []; this.projectiles = []; this.winner = null;
     this.effects = {}; this.training = !!opts.training;
     this.startRound();
@@ -28,9 +31,10 @@ export class Match {
   emit(type, data = {}) { this.events.push({ type, frame: this.frame, ...data }); }
   startRound() {
     this.round++;
-    this.f[0].reset(-260); this.f[1].reset(260);
+    if (this.teamMode) { for (const t of this.team) { t[1].reset(0); t[1].benchCap = t[1].maxHealth; } this.f = [this.team[0][0], this.team[1][0]]; for (const t of this.team) t.forEach((x) => (x.wins = t[0].wins)); }
+    this.f[0].reset(-260); this.f[1].reset(260); this.tagCool = [0, 0];
     this.projectiles = []; this.timer = ROUND_SECONDS * FPS; this.hitstop = 0; this.roundFrame = 0;
-    this.phase = 'intro'; this.phaseT = 0; this.effects = {}; this.koBy = null;
+    this.phase = 'intro'; this.phaseT = 0; this.effects = {}; this.koBy = null; this.cine = null;
     this.emit('roundStart', { round: this.round });
   }
   slowFactor() { return this.effects.slow ? this.effects.slow.value : 1; }
@@ -51,7 +55,8 @@ export class Match {
       this.face();
       return this.events;
     }
-    if (this.phase === 'fight' || this.phase === 'finaleWait') {
+    if (this.cine) this.updateCine();
+    else if (this.phase === 'fight' || this.phase === 'finaleWait') {
       a.think(this, b); b.think(this, a);
     }
     a.update(this, b); b.update(this, a);
@@ -64,7 +69,8 @@ export class Match {
       this.stageEvents();
       if (!this.cheats.noTimer && !this.training) this.timer--;
       if (this.training) { for (const f of this.f) if (f.state === 'idle' && f.health < f.maxHealth) f.health = Math.min(f.maxHealth, f.health + 8); }
-      this.checkRoundEnd();
+      this.benchUpdate();
+      if (!this.cine) this.checkRoundEnd();
     } else this.updatePhases();
     return this.events;
   }
@@ -145,8 +151,10 @@ export class Match {
     for (const pr of this.projectiles) {
       if (pr.delay > 0) continue;
       const def = this.f[1 - pr.owner.side];
+      if (pr.cool > 0) { pr.cool--; continue; }
       if (!pr.dead && overlap(this.pbox(pr), def.hurtbox())) {
-        pr.dead = true;
+        if (pr.p.hits > 1 && (pr.hitsLeft ?? pr.p.hits) > 1) { pr.hitsLeft = (pr.hitsLeft ?? pr.p.hits) - 1; pr.cool = pr.p.every; pr.vx *= 0.5; }
+        else pr.dead = true;
         this.applyHit(pr.owner, def, { ...pr.p, special: true, projectile: true }, true, { x: pr.x, y: pr.y }, pr.ex);
       }
     }
@@ -189,12 +197,15 @@ export class Match {
     def.comboHits++; def.comboDmg += dmg;
     this.damage(def, dmg, att, false);
     att.moveConnected = true;
-    att.meter = Math.min(1000, att.meter + dmg * 0.6 + 10);
-    def.meter = Math.min(1000, def.meter + dmg * 0.35);
+    att.meter = Math.min(METER_MAX, att.meter + dmg * 1.1 + 15);
+    def.meter = Math.min(METER_MAX, def.meter + dmg * 0.55);
     const heavy = dmg >= 90;
     this.hitstop = mv.freeze ? 3 : heavy ? 9 : 6;
     this.emit('hit', { x: at.x, y: at.y, side: def.side, heavy, dmg, combo: def.comboHits, color: isProj ? mv.color : null, kind: mv.anim });
     def.move = null;
+    if (mv.kind === 'ultimate' && !this.cine) { this.startCine(att, def, mv); return; }
+    if (mv.kind === 'superRush' && ++att.superHits >= mv.hits) mv = { ...mv, launch: mv.launchLast };
+    if (mv.launch && !isProj) att.superJumpWindow = 26;
     if (mv.freeze && airborne) { def.frozen = 40; def.juggle++; def.setState('juggle'); def.vy = 0; def.vx = 0; this.emit('freeze', { side: def.side }); return; }
     if (mv.freeze) { def.frozen = Math.max(30, 90 - def.comboHits * 20); def.setState('hitstun'); def.stun = def.frozen + 10; this.emit('freeze', { side: def.side }); return; }
     if (mv.launch || airborne || mv.airKnock && def.y > 0) {
@@ -204,6 +215,8 @@ export class Match {
       def.vy = (mv.launch ? mv.launch.vy : 13) * decay;
       def.vx = -(mv.launch ? mv.launch.vx : 4) * def.facing;
       def.y = Math.max(def.y, 0.5);
+      // air combo: the attacker floats with the rival so chained air attacks can connect
+      if (att.state === 'airAttack' && !isProj) { att.vy = def.vy; att.vx = def.vx * 0.9; }
       return;
     }
     if (mv.knockdown) { def.setState('juggle'); def.vy = 8; def.y = 0.5; def.vx = -5 * def.facing; return; }
@@ -278,11 +291,18 @@ export class Match {
     let loser = null;
     if (a.health <= 0 && b.health <= 0) loser = 'double';
     else if (a.health <= 0) loser = a; else if (b.health <= 0) loser = b;
-    else if (this.timer <= 0) loser = a.health === b.health ? 'double' : a.health < b.health ? a : b;
+    else if (this.timer <= 0) { const th = (f) => f.health + (this.partner(f.side)?.health || 0); loser = th(a) === th(b) ? 'double' : th(a) < th(b) ? a : b; }
     if (!loser) return;
+    // Tag teams: a knocked-out fighter is replaced by a partner who still has health.
+    if (this.teamMode && this.timer > 0) {
+      let swapped = false;
+      for (const f of [a, b]) if (f.health <= 0 && this.partner(f.side)?.health > 0) { this.emit('ko', { side: f.side, partial: true }); this.emit('announce', { text: this.partner(f.side).data.name + ' IN' }); this.tagIn(f.side, true); swapped = true; }
+      if (swapped) return;
+    }
     if (loser === 'double') { this.phase = 'roundEnd'; this.phaseT = 0; this.emit('announce', { text: 'DRAW' }); return; }
     const w = loser === a ? b : a;
     w.wins++;
+    if (this.teamMode) for (const x of this.team[w.side]) x.wins = w.wins;
     this.koBy = w;
     this.emit('ko', { side: loser.side, timeout: this.timer <= 0 });
     this.emit('announce', { text: this.timer <= 0 ? 'TIME' : 'K.O.' });
@@ -291,6 +311,56 @@ export class Match {
       loser.move = null; loser.setState('dizzy'); loser.health = Math.max(loser.health, 0);
       this.emit('announce', { text: 'FINISH IT', delay: 90 });
     } else { this.phase = 'roundEnd'; this.phaseT = 0; }
+  }
+
+  partner(side) { if (!this.teamMode) return null; const t = this.team[side]; return t[0] === this.f[side] ? t[1] : t[0]; }
+  // Tag: the partner jumps in from behind with a jump kick; the active fighter goes to the bench.
+  tagIn(side, forced = false) {
+    const out = this.f[side], inn = this.partner(side), opp = this.f[1 - side];
+    if (!inn || inn.health <= 0 || (!forced && this.tagCool[side] > 0)) return false;
+    inn.benchCap = undefined;
+    out.benchCap = Math.min(out.maxHealth, out.health + 180);
+    const from = Math.max(-this.half + 60, Math.min(this.half - 60, out.x - Math.sign(opp.x - out.x || 1) * 160));
+    Object.assign(inn, { x: from, y: 220, vy: 4, vx: Math.sign(opp.x - from) * 7, facing: Math.sign(opp.x - from) || 1, invuln: 20, meter: out.meter, move: null, comboHits: 0, frozen: 0 });
+    inn.setState('air'); inn.airAttackUsed = false;
+    out.move = null; out.setState('idle'); out.vx = 0; out.y = 0;
+    this.f[side] = inn; this.tagCool[side] = 180;
+    this.emit('tag', { side, name: inn.data.name, forced });
+    return true;
+  }
+  benchUpdate() {
+    if (!this.teamMode) return;
+    for (let s = 0; s < 2; s++) {
+      if (this.tagCool[s] > 0) this.tagCool[s]--;
+      const b = this.partner(s);
+      if (b && b.health > 0 && b.benchCap !== undefined && b.health < b.benchCap) b.health = Math.min(b.benchCap, b.health + 0.4);
+    }
+  }
+
+  superFlash(f, ult) {
+    this.hitstop = ult ? 55 : 40; // the classic freeze before a super
+    this.emit('superFlash', { side: f.side, ult, color: f.data.look.glow, name: f.data.name });
+  }
+  startCine(att, def, mv) {
+    this.cine = { att, def, mv, t: 0, done: 0 };
+    att.move = null; att.setState('ultimateCine'); def.move = null; def.setState('ultimateVictim'); def.comboHits++;
+    this.emit('ultimate', { side: att.side, color: att.data.look.glow, x: def.x });
+  }
+  updateCine() {
+    const c = this.cine; c.t++;
+    const every = Math.floor(c.mv.cine / (c.mv.cineHits + 1));
+    if (c.t % every === 0 && c.done < c.mv.cineHits) {
+      c.done++;
+      const side = c.done % 2 ? 1 : -1;
+      c.att.x = Math.max(-this.half + 40, Math.min(this.half - 40, c.def.x + side * 95)); c.att.facing = c.def.x >= c.att.x ? 1 : -1;
+      const dmg = c.mv.cineDmg / c.mv.cineHits * c.att.data.stats.dmg;
+      this.damage(c.def, this.cheats.oneHit ? c.def.health : dmg, c.att, false);
+      this.emit('hit', { x: c.def.x, y: 110 + (c.done % 3) * 30, side: c.def.side, heavy: true, dmg, combo: c.def.comboHits + c.done, color: c.att.data.look.glow, kind: 'ultimate' });
+    }
+    if (c.t >= c.mv.cine) {
+      c.att.setState('idle'); c.def.setState('juggle'); c.def.vy = 14; c.def.y = 0.5; c.def.vx = -6 * c.def.facing;
+      this.cine = null; this.emit('ultimateEnd', { side: c.att.side });
+    }
   }
 
   startFinale(w) {

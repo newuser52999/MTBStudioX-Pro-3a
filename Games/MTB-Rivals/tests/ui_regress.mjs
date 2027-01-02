@@ -24,6 +24,20 @@ ok(await p.evaluate(() => !!document.querySelector('.logo')?.textContent.include
 await p.keyboard.press('Escape'); await p.waitForTimeout(500);
 ok(!(await p.evaluate(() => !!document.querySelector('.logo')?.textContent.includes('PAUSED'))), 'Esc again resumes');
 await p.close();
+// team battle: pick 4, fight, tag; exactly two fighters visible and the HUD name changes
+p = await br.newPage({ viewport: { width: 1280, height: 720 } });
+p.on('pageerror', (e) => errs.push(e.message));
+await p.goto(GAME); await p.waitForFunction(() => window.__game, null, { timeout: 60000 });
+for (const k of ['Enter', 'ArrowDown', 'ArrowDown', 'Enter', 'Enter', 'ArrowRight', 'Enter', 'Enter', 'ArrowLeft', 'Enter', 'Enter']) { await p.keyboard.press(k); await p.waitForTimeout(500); }
+await p.waitForFunction(() => window.__game.match?.phase === 'fight', null, { timeout: 30000 });
+const before = await p.evaluate(() => document.getElementById('n0').textContent);
+await p.keyboard.down('KeyO'); await p.keyboard.down('KeyL'); await p.waitForTimeout(400); await p.keyboard.up('KeyO'); await p.keyboard.up('KeyL');
+await p.waitForTimeout(800);
+const t = await p.evaluate(() => { const g = window.__game; return { team: g.match.teamMode, name: document.getElementById('n0').textContent, visible: [...g.view.modelMap.values()].filter((m) => m.group.visible).length, partner: document.getElementById('pt0').style.display }; });
+ok(t.team && t.partner === 'flex', 'team battle started with a partner bar');
+ok(t.name !== before, 'tag swaps the active fighter: ' + before + ' -> ' + t.name);
+ok(t.visible === 2, 'exactly two fighters visible: ' + t.visible);
+await p.close();
 // phone with touch: tap through title, menu, select
 p = await br.newPage({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
 p.on('pageerror', (e) => errs.push(e.message));

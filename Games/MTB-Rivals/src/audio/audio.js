@@ -66,6 +66,7 @@ export class Audio {
       case 'select': this.tone('square', 440, 880, 0.12, 0.2); this.tone('square', 660, 1320, 0.12, 0.15, 0.08); break;
       case 'cheat': [523, 659, 784, 1047].forEach((f, i) => this.tone('square', f, f, 0.12, 0.18, i * 0.09)); break;
       case 'finale': this.tone('sawtooth', 60, 30, 2.5, 0.6); this.noise(2.5, 200, 3000, 0.5, 0.5); [262, 330, 392, 523].forEach((f, i) => this.tone('triangle', f, f, 1.6, 0.15, i * 0.1)); break;
+      case 'super': this.tone('sawtooth', 80, 800, o.ult ? 0.7 : 0.45, 0.35); this.noise(o.ult ? 0.8 : 0.5, 300, 6000, 0.7, 0.4); [392, 523, 659].forEach((f, i) => this.tone('square', f, f, 0.18, 0.12, 0.05 + i * 0.07)); break;
       case 'ex': this.tone('sawtooth', 300, 1200, 0.35, 0.25); break;
       default: break;
     }

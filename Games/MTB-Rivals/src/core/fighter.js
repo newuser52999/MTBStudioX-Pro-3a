@@ -1,10 +1,11 @@
 // One fighter: state machine, movement, normals, chains, specials. Deterministic, no rendering.
 import { BTN, InputBuffer, relDir } from './input.js';
-import { NORMALS, CHAINS, chainMove, FINALE } from './moves.js';
+import { NORMALS, CHAINS, chainMove, FINALE, SUPER_IN } from './moves.js';
 
 export const GROUND = 0, GRAVITY = 1.1, MAX_FALL = -30;
 const BTN_OF = { LP: BTN.LP, HP: BTN.HP, LK: BTN.LK, HK: BTN.HK };
-const ACTIONABLE = new Set(['idle', 'walk', 'run', 'crouch', 'block', 'crouchBlock']); // backdash is airborne: it must land first
+const ACTIONABLE = new Set(['idle', 'walk', 'run', 'crouch', 'block', 'crouchBlock']);
+const PUNCH = BTN.LP | BTN.HP, KICK = BTN.LK | BTN.HK; // backdash is airborne: it must land first
 
 export class Fighter {
   constructor(data, side) {
@@ -23,6 +24,7 @@ export class Fighter {
     this.state = 'idle'; this.t = 0; this.move = null; this.hitSet = new Set();
     this.stun = 0; this.comboHits = 0; this.comboDmg = 0; this.juggle = 0; this.invuln = 0;
     this.chain = null; this.chainStep = 0; this.airAttackUsed = false; this.moveConnected = false;
+    this.superJumpWindow = 0; this.airChain = 0; this.airDashed = false; this.superHits = 0; this.pushblocked = false;
     this.ex = false; this.frozen = 0; this.grabbedBy = null; this.lastHitBy = null; this.lastCombo = 0;
   }
   get h() { return this.data.look.h; }
@@ -49,7 +51,7 @@ export class Fighter {
   }
   setState(s) { this.state = s; this.t = 0; }
   startMove(m, state = 'attack') {
-    this.move = m; this.hitSet = new Set(); this.moveConnected = false; this.teleported = false; this.spawned = false;
+    this.move = m; this.hitSet = new Set(); this.moveConnected = false; this.superHits = 0; this.teleported = false; this.spawned = false;
     this.setState(state);
     if (m.invuln) this.invuln = m.invuln;
   }
@@ -61,6 +63,27 @@ export class Fighter {
     const up = d >= 7, down = d <= 3, fwd = d % 3 === 0, back = d % 3 === 1;
     const held = this.buf.heldAt(0);
     if (this.frozen > 0) { this.frozen--; return; }
+    // Pushblock (Marvel vs. Capcom style): both punches while blocking shove the attacker away.
+    if (this.state === 'blockstun' && !this.pushblocked && this.buf.pressedWithin(BTN.LP, 9) >= 0 && this.buf.pressedWithin(BTN.HP, 9) >= 0) { // window covers the hit-freeze
+      this.pushblocked = true; this.stun = Math.min(this.stun, 5);
+      const dir = Math.sign(opp.x - this.x || -this.facing); opp.x += dir * 45; opp.vx = dir * 14; m.emit('pushblock', { side: this.side, x: (this.x + opp.x) / 2 }); return;
+    }
+    // Super jump after a launcher connects: chase the opponent for an air combo.
+    let recentUp = up; for (let k = 1; k < 12 && !recentUp; k++) recentUp = relDir(this.buf.dir(k), this.facing) >= 7; // up pressed during hit-freeze counts
+    if (this.superJumpWindow > 0 && recentUp && (this.actionable || (this.state === 'attack' || this.state === 'special') && this.moveConnected) && this.grounded) {
+      this.superJumpWindow = 0; this.move = null; this.setState('air'); this.y = 0.1; this.vy = Math.max(opp.vy + 6, 18) * Math.sqrt(m.gravityFactor());
+      this.vx = Math.max(-9, Math.min(9, (opp.x - this.x) * 0.05)); this.airAttackUsed = false; this.airChain = 0; this.airDashed = false;
+      m.emit('superJump', { side: this.side, x: this.x }); return;
+    }
+    // Air chain: a connected air attack can chain into another one (up to 4 per jump).
+    if (this.state === 'airAttack' && this.moveConnected && this.airChain < 3) {
+      const p = this.buf.pressedWithin(PUNCH | KICK, 3);
+      if (p >= 0 && this.t > 4) { const pb = this.buf.pressedAt(p); this.airChain++; this.startMove(NORMALS[pb & KICK ? 'jumpKick' : 'jumpPunch'], 'airAttack'); return; }
+    }
+    // Air dash (ninja and mystic fighters): forward, forward in the air, once per jump.
+    if (this.state === 'air' && this.data.airDash && !this.airDashed && this.y > 40 && this.buf.motion(['F', 'F'], this.facing, 12)) {
+      this.airDashed = true; this.setState('airdash'); this.vx = 13 * this.facing; this.vy = 0; m.emit('airDash', { side: this.side }); return;
+    }
 
     // Specials and normals can be started from neutral states (and cancelled into from a connected normal).
     const canCancel = this.state === 'attack' && this.moveConnected && this.t < this.move.startup + this.move.active + 8 && !this.move.air;
@@ -83,6 +106,8 @@ export class Fighter {
     }
     if (!this.actionable) return;
 
+    // Tag (teams): Run + Block together.
+    if (m.teamMode && (held & BTN.RUN) && (held & BTN.BL) && (this.buf.pressedWithin(BTN.RUN, 3) >= 0 || this.buf.pressedWithin(BTN.BL, 3) >= 0) && m.tagIn(this.side)) return;
     const blocking = (held & BTN.BL) !== 0;
     const pressed = this.buf.pressedWithin(BTN.LP | BTN.HP | BTN.LK | BTN.HK, 3);
     if (pressed >= 0 && !blocking) {
@@ -141,6 +166,20 @@ export class Fighter {
       m.startFinale(this);
       return true;
     }
+    // Supers: down-forward twice + punch (1 bar) or + kick (Ultimate, 3 bars). Checked before specials.
+    if (this.state !== 'air' && this.data.supers) {
+      const p = this.buf.pressedWithin(PUNCH, 3) >= 0, k = this.buf.pressedWithin(KICK, 3) >= 0;
+      if ((p || k) && this.buf.motion(SUPER_IN, this.facing, 40)) {
+        const ult = k && !p, cost = ult ? 3000 : 1000;
+        if (this.meter >= cost || m.cheats.freeSpecials) {
+          if (!m.cheats.freeSpecials) this.meter -= cost;
+          this.ex = false; this.y = 0; this.vy = 0;
+          this.startMove(ult ? this.data.supers.ultimate : this.data.supers.superMove, 'special'); this.vx = 0; this.invuln = 12;
+          m.superFlash(this, ult);
+          return true;
+        }
+      }
+    }
     for (const sp of this.data.specials) {
       const [steps, btn] = sp.in;
       if (this.buf.pressedWithin(BTN_OF[btn], 3) < 0) continue;
@@ -163,6 +202,8 @@ export class Fighter {
   update(m, opp) {
     this.t++;
     if (this.invuln > 0) this.invuln--;
+    if (this.superJumpWindow > 0) this.superJumpWindow--;
+    if (this.state !== 'blockstun') this.pushblocked = false;
     if (this.run < 1000 && this.state !== 'run') this.run += 2;
     const g = GRAVITY * m.gravityFactor();
     switch (this.state) {
@@ -170,6 +211,8 @@ export class Fighter {
         this.vx = 0;
         if (this.t >= 4) { this.vy = this.data.stats.jump; this.vx = this.jumpDir * 5.2 * this.facing; this.y = 0.1; this.airAttackUsed = false; this.setState('air'); }
         break;
+      case 'airdash': this.vy = 0; if (this.t >= 16) { this.setState('air'); this.vx *= 0.6; } break;
+      case 'ultimateCine': case 'ultimateVictim': this.vx = 0; if (this.y > 0) this.vy = Math.max(MAX_FALL, this.vy - g); break;
       case 'air': case 'airAttack': case 'backdash': case 'juggle':
         this.vy = Math.max(MAX_FALL, this.vy - g);
         if (this.state === 'airAttack' && this.t > this.move.startup + this.move.active) this.state = 'air';
@@ -215,7 +258,8 @@ export class Fighter {
       this.vx = 0;
       return;
     }
-    if (this.state === 'air' || this.state === 'airAttack' || this.state === 'backdash') {
+    if (this.state === 'ultimateCine' || this.state === 'ultimateVictim') return;
+    if (this.state === 'air' || this.state === 'airAttack' || this.state === 'backdash' || this.state === 'airdash') {
       this.move = null; this.vx = 0; this.setState('idle');
       m.emit('land', { side: this.side, x: this.x });
     }
@@ -258,6 +302,15 @@ export class Fighter {
           this.vx = mv.vx * this.facing;
           const every = Math.max(4, Math.floor(mv.active / mv.hits));
           if ((t - a) % every === 0) this.hitSet = new Set();
+        } else this.vx *= 0.7;
+        break;
+      case 'superBeam':
+        if (t === a && !this.spawned) { this.spawned = true; m.spawnProjectile(this, mv.proj, false); }
+        break;
+      case 'superRush': case 'ultimate':
+        if (t >= a && t < b) {
+          this.vx = mv.vx * this.facing * (mv.kind === 'ultimate' && this.moveConnected ? 0 : 1);
+          if (mv.kind === 'superRush') { const every = Math.max(4, Math.floor(mv.active / mv.hits)); if ((t - a) % every === 0) this.hitSet = new Set(); }
         } else this.vx *= 0.7;
         break;
       case 'counter': break;

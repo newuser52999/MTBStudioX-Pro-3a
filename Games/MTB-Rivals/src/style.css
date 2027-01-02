@@ -129,3 +129,14 @@ h1, h2, h3, h4, .logo, .announce, .timer, .name, .combo, li, .boot { font-family
 .select .tback { top: auto; bottom: 8px; }
 .tback { position: fixed; top: 10px; right: 12px; z-index: 9; min-width: 88px; height: 44px; border-radius: 22px; border: 2px solid #fff6; background: #000a; color: #fff; font: 600 16px Oswald, sans-serif; }
 @media (max-height: 520px) { .panel.left { top: 4px; transform: none; max-height: calc(100vh - 8px); overflow: auto; padding-right: 100px; } .panel.wide { top: 6px; transform: translateX(-50%); max-height: calc(100vh - 12px); padding: 12px 16px; } .moves { margin-top: 8px; padding: 8px 10px; } .moves p { font-size: 12px; } }
+
+.meter { position: relative; }
+.meter .seg { position: absolute; top: -1px; bottom: -1px; left: 33.3%; width: 2px; background: #000c; }
+.meter .seg.s2 { left: 66.6%; }
+.lv { font-family: Oswald, sans-serif; font-size: 18px; color: #7cf; min-width: 14px; text-shadow: 0 0 8px #39f; }
+
+.partner { display: none; align-items: center; gap: 6px; margin-top: 4px; font: 500 12px Oswald, sans-serif; color: #ddd; }
+.s1 .partner { flex-direction: row-reverse; }
+.partner i { display: block; width: 90px; height: 6px; background: #1a0606; border: 1px solid #fff8; }
+.partner em { display: block; height: 100%; background: #f2b01e; transform-origin: left; }
+.s1 .partner em { transform-origin: right; }
