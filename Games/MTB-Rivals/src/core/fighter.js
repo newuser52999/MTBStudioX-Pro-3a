@@ -209,7 +209,7 @@ export class Fighter {
     switch (this.state) {
       case 'jumpsquat':
         this.vx = 0;
-        if (this.t >= 4) { this.vy = this.data.stats.jump; this.vx = this.jumpDir * 5.2 * this.facing; this.y = 0.1; this.airAttackUsed = false; this.setState('air'); }
+        if (this.t >= 4) { this.vy = this.data.stats.jump; this.vx = this.jumpDir * 5.2 * this.facing; this.y = 0.1; this.airAttackUsed = false; this.airDashed = false; this.airChain = 0; this.setState('air'); }
         break;
       case 'airdash': this.vy = 0; if (this.t >= 16) { this.setState('air'); this.vx *= 0.6; } break;
       case 'ultimateCine': case 'ultimateVictim': this.vx = 0; if (this.y > 0) this.vy = Math.max(MAX_FALL, this.vy - g); break;

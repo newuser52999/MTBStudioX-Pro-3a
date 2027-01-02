@@ -389,6 +389,22 @@ test('tag teams: Run+Block tags the partner in; a KO brings the partner in; the 
   check(!!bench && bench.health > 0, 'bench fighter kept');
 });
 
+test('review 7: air dash works on every jump, and the clock stops during an ultimate', () => {
+  const m = fightReady('kaida', 'gorm'); place(m, -600, 600);
+  let dashes = 0;
+  for (let j = 0; j < 3; j++) {
+    m.step([{ dir: 8, held: 0 }, N]); run(m, 12);
+    for (const d of [6, 5, 6]) if (m.step([{ dir: d, held: 0 }, N]).some((e) => e.type === 'airDash')) dashes++;
+    run(m, 120); place(m, m.f[0].x - 300, 600);
+  }
+  check(dashes === 3, 'air dashes on 3 jumps: ' + dashes);
+  const u = fightReady('brann', 'rook'); place(u, -120, 120); u.f[0].meter = 3000;
+  for (const [k, d] of [2, 3, 6, 5, 2, 3, 6].entries()) u.step([{ dir: d, held: k === 6 ? BTN.HK : 0 }, N]);
+  let t0 = null, t1 = null;
+  for (let k = 0; k < 400; k++) { u.step([N, N]); if (u.cine && t0 === null) t0 = u.timer; if (u.cine) t1 = u.timer; }
+  check(t0 !== null && t0 === t1, 'timer frozen during the cinematic: ' + t0 + ' -> ' + t1);
+});
+
 for (const [name, fn] of tests) {
   const before = fails, t0 = performance.now();
   try { fn(); } catch (e) { fails++; console.log('   ERROR', e.stack); }

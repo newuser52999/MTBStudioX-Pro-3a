@@ -10,6 +10,17 @@ import { Fx } from './fx.js';
 
 const U = 0.01;
 
+// Camera target that frames both fighters horizontally AND vertically (super jumps, air combos).
+export function cameraTarget(a, b, fov, aspect) {
+  const sep = Math.abs(a.x - b.x) * U;
+  const top = Math.max(a.y, b.y) * U + 2.1, bottom = Math.min(a.y, b.y) * U;
+  let z = Math.max(6.2, Math.min(12.5, 4.6 + sep * 0.95));
+  const half = Math.tan((fov * Math.PI) / 360);
+  z = Math.max(z, Math.min(36, ((top - bottom) / 2 + 0.6) / (half * 0.78))); // pull back until the highest fighter fits
+  const y = Math.max(1.25, (top + bottom) / 2 - 0.15);
+  return { x: (a.x + b.x) / 2 * U, y, z };
+}
+
 export class GameView {
   constructor(canvas, quality = 'high') {
     this.quality = quality;
@@ -83,7 +94,7 @@ export class GameView {
         case 'stageEvent': this.stage.event(e.name, { thunder: () => audio.play('thunder'), rumble: () => audio.play('rumble'), crowd: () => audio.play('crowd') }); hud.stageEvent(e.name); break;
         case 'finale': { const v = m.f[1 - e.side]; this.finaleT = 0; this.cam.focus = v; setTimeout(() => { this.fx.finale(v.x, e.color); audio.play('finale'); this.cam.shake = 0.35; this.finaleHide = v.side; }, 900); break; }
         case 'superFlash': this.superDim = e.ult ? 1.2 : 0.9; this.cam.focus = m.f[e.side]; this.focusT = e.ult ? 0.55 : 0.4; this.fx.exAura(m.f[e.side], e.color); this.fx.flashLight(new THREE.Vector3(m.f[e.side].x * U, 1.2, 0.5), e.color, 12, 0.5); audio.play('super', { ult: e.ult }); hud.flashText(e.ult ? 'ULTIMATE' : 'SUPER', e.side); break;
-        case 'ultimate': this.cam.focus = m.f[1 - e.side]; this.focusT = 2.0; this.fx.finale(e.x, e.color); audio.play('finale'); break;
+        case 'ultimate': this.cam.focus = m.f[1 - e.side]; this.focusT = 2.0; this.fx.exAura(m.f[1 - e.side], e.color); this.fx.hit({ x: e.x, y: 120, color: e.color }, true); audio.play('finale'); break; // no white-out
         case 'ultimateEnd': this.cam.focus = null; break;
         case 'tag': this.fx.puff(m.f[e.side].x, m.f[e.side].data.look.glow); audio.play('whoosh'); hud.flashText(e.name + ' IN', e.side); hud.setup(m); break;
         case 'superJump': this.fx.dust(m.f[e.side].x, true); audio.play('whoosh'); break;
@@ -112,7 +123,7 @@ export class GameView {
     this.fx.syncProjectiles(m.projectiles, dt); this.fx.update(dt);
     // camera: frame both fighters, widen as they separate, clamp to the stage
     const [a, b] = m.f, sep = Math.abs(a.x - b.x) * U;
-    let tx = (a.x + b.x) / 2 * U, tz = Math.max(6.2, Math.min(12.5, 4.6 + sep * 0.95)), ty = 1.25 + Math.max(a.y, b.y) * U * 0.35;
+    let { x: tx, y: ty, z: tz } = cameraTarget(a, b, this.camera.fov, this.camera.aspect);
     if (this.cam.focus && m.phase === 'matchEnd' && m.phaseT > 60) this.cam.focus = m.winner; // show the winner's victory
     if (this.focusT > 0) { this.focusT -= dt; if (this.focusT <= 0 && !m.cine && m.phase === 'fight') this.cam.focus = null; }
     if (this.superDim > 0) { this.superDim = Math.max(0, this.superDim - dt * 1.6); this.renderer.toneMappingExposure = 1.25 * (1 - Math.min(0.65, this.superDim * 0.6)); }

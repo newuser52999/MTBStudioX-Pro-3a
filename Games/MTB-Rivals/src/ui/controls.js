@@ -21,7 +21,7 @@ export class Controls {
   buildTouch() {
     const wrap = document.createElement('div'); wrap.id = 'touch';
     wrap.innerHTML = `<div class="tpad"><div class="tstick"></div></div>
-      <div class="tpause" data-p="1">II</div><div class="tbtns"><b data-b="LP">LP</b><b data-b="HP">HP</b><b data-b="BL">BL</b><b data-b="LK">LK</b><b data-b="HK">HK</b><b data-b="RUN">RUN</b></div>`;
+      <div class="tpause" data-p="1">II</div><div class="tbtns"><b data-b="LP">LP</b><b data-b="HP">HP</b><b data-b="BL">BL</b><b data-b="LK">LK</b><b data-b="HK">HK</b><b data-b="RUN">RUN</b><b data-b="TAG" class="ttag">TAG</b></div>`;
     this.root.appendChild(wrap);
     const pad = wrap.querySelector('.tpad'), stick = wrap.querySelector('.tstick');
     let padId = null;
@@ -36,7 +36,7 @@ export class Controls {
     const padEnd = (e) => { for (const t of e.changedTouches) if (t.identifier === padId) { padId = null; this.touch.dir = 5; stick.style.transform = ''; } };
     pad.addEventListener('touchend', padEnd); pad.addEventListener('touchcancel', padEnd);
     for (const b of wrap.querySelectorAll('b')) {
-      const bit = BTN[b.dataset.b];
+      const bit = b.dataset.b === 'TAG' ? BTN.RUN | BTN.BL : BTN[b.dataset.b]; // TAG = Run + Block together
       b.addEventListener('touchstart', (e) => { e.preventDefault(); this.touch.held |= bit; b.classList.add('on'); this.menuEdges.push('Touch' + b.dataset.b); }, { passive: false });
       const up = (e) => { e.preventDefault(); this.touch.held &= ~bit; b.classList.remove('on'); };
       b.addEventListener('touchend', up); b.addEventListener('touchcancel', up);

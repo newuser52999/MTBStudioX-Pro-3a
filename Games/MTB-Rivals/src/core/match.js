@@ -67,7 +67,7 @@ export class Match {
     if (this.phase === 'fight') {
       this.roundFrame++;
       this.stageEvents();
-      if (!this.cheats.noTimer && !this.training) this.timer--;
+      if (!this.cheats.noTimer && !this.training && !this.cine) this.timer--; // the clock stops during an ultimate
       if (this.training) { for (const f of this.f) if (f.state === 'idle' && f.health < f.maxHealth) f.health = Math.min(f.maxHealth, f.health + 8); }
       this.benchUpdate();
       if (!this.cine) this.checkRoundEnd();
@@ -216,7 +216,7 @@ export class Match {
       def.vx = -(mv.launch ? mv.launch.vx : 4) * def.facing;
       def.y = Math.max(def.y, 0.5);
       // air combo: the attacker floats with the rival so chained air attacks can connect
-      if (att.state === 'airAttack' && !isProj) { att.vy = def.vy; att.vx = def.vx * 0.9; }
+      if (att.state === 'airAttack' && !isProj && airborne) { att.vy = def.vy; att.vx = def.vx * 0.9; }
       return;
     }
     if (mv.knockdown) { def.setState('juggle'); def.vy = 8; def.y = 0.5; def.vx = -5 * def.facing; return; }
@@ -358,7 +358,7 @@ export class Match {
       this.emit('hit', { x: c.def.x, y: 110 + (c.done % 3) * 30, side: c.def.side, heavy: true, dmg, combo: c.def.comboHits + c.done, color: c.att.data.look.glow, kind: 'ultimate' });
     }
     if (c.t >= c.mv.cine) {
-      c.att.setState('idle'); c.def.setState('juggle'); c.def.vy = 14; c.def.y = 0.5; c.def.vx = -6 * c.def.facing;
+      c.att.setState('idle'); c.def.setState('juggle'); c.def.vy = 14; c.def.y = 0.5; c.def.vx = -3 * c.def.facing;
       this.cine = null; this.emit('ultimateEnd', { side: c.att.side });
     }
   }
