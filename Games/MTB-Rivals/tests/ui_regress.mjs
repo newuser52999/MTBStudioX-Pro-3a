@@ -14,6 +14,8 @@ for (let i = 0; i < 3; i++) { await p.keyboard.press('KeyI'); await p.waitForTim
 ok(!(await p.evaluate(() => !!document.querySelector('.logo')?.textContent.includes('PAUSED'))), 'High Punch does not pause');
 await p.keyboard.press('Escape'); await p.waitForTimeout(500);
 ok(await p.evaluate(() => !!document.querySelector('.logo')?.textContent.includes('PAUSED')), 'Esc pauses');
+await p.keyboard.press('Escape'); await p.waitForTimeout(500);
+ok(!(await p.evaluate(() => !!document.querySelector('.logo')?.textContent.includes('PAUSED'))), 'Esc again resumes');
 await p.close();
 // phone with touch: tap through title, menu, select
 p = await br.newPage({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
@@ -27,5 +29,6 @@ const h = await p.evaluate(() => document.querySelector('.cell').getBoundingClie
 ok(h >= 40, 'portrait cells readable on phone: ' + Math.round(h) + 'px');
 await p.screenshot({ path: 'shots/phone_select.png' });
 for (let i = 0; i < 7; i++) { /* logo secret is on the main menu */ }
+await p.goto(GAME + '#x'); await p.waitForTimeout(100);
 ok(errs.length === 0, 'no page errors ' + errs.join(' | '));
 await br.close(); process.exit(fails ? 1 : 0);

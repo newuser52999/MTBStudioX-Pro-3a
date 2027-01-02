@@ -64,8 +64,10 @@ export class Fighter {
 
     // Specials and normals can be started from neutral states (and cancelled into from a connected normal).
     const canCancel = this.state === 'attack' && this.moveConnected && this.t < this.move.startup + this.move.active + 8 && !this.move.air;
-    if (this.actionable || canCancel || (this.state === 'air' && !this.airAttackUsed)) {
-      if (this.trySpecial(m, opp, held)) return;
+    const dashCancel = this.state === 'backdash' && this.t < 6; // B,B + button specials start from a backdash
+    if (this.actionable || canCancel || dashCancel || (this.state === 'air' && !this.airAttackUsed)) {
+      if (dashCancel) { const y = this.y, vy = this.vy, vx = this.vx; this.y = 0; this.vy = 0; if (this.trySpecial(m, opp, held)) { this.vx = 0; this.invuln = 0; return; } this.y = y; this.vy = vy; this.vx = vx; }
+      else if (this.trySpecial(m, opp, held)) return;
     }
     if (this.state === 'attack' && this.chain && this.moveConnected) {
       if (this.tryChain()) return;
@@ -182,6 +184,7 @@ export class Fighter {
       case 'special': this.updateSpecial(m, opp, g); break;
       case 'hitstun': case 'blockstun':
         this.vx *= 0.86;
+        if (this.y > 0) this.vy = Math.max(MAX_FALL, this.vy - g);
         if (--this.stun <= 0) { this.setState('idle'); this.comboEnd(); }
         break;
       case 'knockdown':

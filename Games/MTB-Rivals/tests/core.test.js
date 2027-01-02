@@ -222,6 +222,66 @@ test('review: chip damage from a blocked special can finish a round', () => {
   check(m.f[0].wins === 1, 'chip KO wins the round');
 });
 
+test('review 2: B,B + button specials work with a 0-3 frame gap (every fighter)', () => {
+  let tried = 0;
+  for (const r of ROSTER) {
+    const d = buildFighterData(r);
+    for (const sp of d.specials.filter((x) => x.in[0].join() === 'B,B')) {
+      for (let gap = 0; gap <= 3; gap++) {
+        const m = new Match(r, byId('rook'), stage);
+        while (m.phase !== 'fight') m.step([N, N]);
+        place(m, -200, 200);
+        const btn = { LP: BTN.LP, HP: BTN.HP, LK: BTN.LK, HK: BTN.HK }[sp.in[1]];
+        let started = false;
+        const seq = [4, 5, 4, ...Array(gap).fill(4)];
+        for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: gap === 0 && k === 2 ? btn : 0 }, N]);
+        if (gap > 0) m.step([{ dir: 4, held: btn }, N]);
+        for (let k = 0; k < 4; k++) { m.step([{ dir: 5, held: btn }, N]); if (m.f[0].state === 'special' && m.f[0].move?.name === sp.name) started = true; }
+        check(started, `${r.id} ${sp.name} with ${gap}-frame gap`);
+        run(m, 200);
+        check(m.f[0].y === 0, `${r.id} ${sp.name} lands (y=${m.f[0].y.toFixed(1)})`);
+        tried++;
+      }
+    }
+  }
+  check(tried >= 80, 'B,B specials tested: ' + tried);
+});
+
+test('review 2: the dazed loser cannot be thrown or command-grabbed', () => {
+  for (const [who, act] of [['rook', { dir: 6, held: BTN.LP }], ['torvan', null]]) {
+    const m = koInAir(who, 'rook');
+    run(m, 150); place(m, 0, 80);
+    if (act) { run(m, 1, act); run(m, 40); }
+    else { for (const [d, b] of [[6, 0], [5, 0], [6, 0], [6, BTN.LP]]) m.step([{ dir: d, held: b }, N]); run(m, 40); }
+    check(m.f[1].state === 'dizzy', who + ': loser still dazed (' + m.f[1].state + ')');
+  }
+});
+
+test('review 2: a Frost Orb hit in the air falls to the ground', () => {
+  const m = fightReady('ixel', 'rook'); place(m, -300, 300);
+  const seq = [2, 3, 6, 6];
+  for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.LP : 0 }, N]);
+  let airHit = false;
+  for (let k = 0; k < 160; k++) { const ev = m.step([N, { dir: k < 40 ? 5 : 7, held: 0 }]); if (ev.some((e) => e.type === 'freeze') && m.f[1].y > 0) airHit = true; }
+  run(m, 300);
+  check(m.f[1].y === 0, 'landed, y=' + m.f[1].y.toFixed(0) + (airHit ? ' (hit in air)' : ' (grounded hit)'));
+});
+
+test('review 2: random-input fuzz: nobody floats, nothing breaks (200 matches)', () => {
+  let seed = 12345; const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
+  let bad = 0;
+  for (let i = 0; i < 200; i++) {
+    const m = new Match(ROSTER[i % 40], ROSTER[(i * 13 + 5) % 40], STAGES[i % 40], { roundsToWin: 1 });
+    const air = [0, 0];
+    for (let k = 0; k < 3000 && m.phase !== 'matchEnd'; k++) {
+      const inp = () => ({ dir: 1 + Math.floor(rnd() * 9), held: rnd() < 0.3 ? 1 << Math.floor(rnd() * 6) : 0 });
+      m.step([inp(), inp()]);
+      for (const f of m.f) { air[f.side] = f.y > 0 ? air[f.side] + 1 : 0; if (air[f.side] > 400 || !Number.isFinite(f.y) || f.y > 1500) { bad++; air[f.side] = -1e9; } }
+    }
+  }
+  check(bad === 0, 'fighters stuck in the air: ' + bad);
+});
+
 for (const [name, fn] of tests) {
   const before = fails, t0 = performance.now();
   try { fn(); } catch (e) { fails++; console.log('   ERROR', e.stack); }

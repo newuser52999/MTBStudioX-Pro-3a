@@ -195,6 +195,7 @@ export class Match {
     this.hitstop = mv.freeze ? 3 : heavy ? 9 : 6;
     this.emit('hit', { x: at.x, y: at.y, side: def.side, heavy, dmg, combo: def.comboHits, color: isProj ? mv.color : null, kind: mv.anim });
     def.move = null;
+    if (mv.freeze && airborne) { def.frozen = 40; def.juggle++; def.setState('juggle'); def.vy = 0; def.vx = 0; this.emit('freeze', { side: def.side }); return; }
     if (mv.freeze) { def.frozen = Math.max(30, 90 - def.comboHits * 20); def.setState('hitstun'); def.stun = def.frozen + 10; this.emit('freeze', { side: def.side }); return; }
     if (mv.launch || airborne || mv.airKnock && def.y > 0) {
       def.juggle++;
@@ -223,13 +224,13 @@ export class Match {
   }
 
   tryThrow(att, def) {
-    if (Math.abs(att.x - def.x) > 110 || !def.grounded || def.invuln || def.state === 'thrown' || def.state === 'juggle') return;
+    if (Math.abs(att.x - def.x) > 110 || !def.grounded || def.invuln || def.state === 'thrown' || def.state === 'juggle' || def.state === 'dizzy') return;
     // Throw escape: defender pressed LP in the last 8 frames.
     if (def.buf.pressedWithin(1, 8) >= 0 && (def.actionable || (def.state === 'attack' && def.t < 8))) { this.emit('throwEscape', { x: (att.x + def.x) / 2 }); att.vx = -6 * att.facing; def.vx = 6 * att.facing; return; }
     this.grabTo(att, def, att.move.dmg * att.data.stats.dmg, 'throw');
   }
   tryCommandGrab(att, def) {
-    if (Math.abs(att.x - def.x) > att.move.range || !def.grounded || def.invuln || def.state === 'juggle' || def.state === 'thrown') return;
+    if (Math.abs(att.x - def.x) > att.move.range || !def.grounded || def.invuln || def.state === 'juggle' || def.state === 'thrown' || def.state === 'dizzy') return;
     att.moveConnected = true;
     this.grabTo(att, def, att.move.dmg * att.data.stats.dmg * (att.ex ? 1.4 : 1), 'grab');
   }
