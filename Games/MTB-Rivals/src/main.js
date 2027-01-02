@@ -35,7 +35,7 @@ let attract = null;
 function setScreen(s) {
   screen = s; ui.innerHTML = ''; ui.className = s.cls || ''; if (s.build) s.build(ui);
   // Touch / mouse: tap a list item to choose it; tap anywhere on a "press start" screen to continue.
-  ui.querySelectorAll('.panel > ul > li').forEach((li, k) => { if (!li.dataset.k) li.addEventListener('click', () => { if (screen !== s) return; s.i = k; s.input('ok'); }); });
+  ui.querySelectorAll('.panel > ul:not(.tips) > li').forEach((li, k) => { if (!li.dataset.k) li.addEventListener('click', () => { if (screen !== s) return; s.i = k; s.input('ok'); }); });
   if (controls.hasTouch && s.cls !== 'fight' && s !== Title) {
     const b = el('<button class="tback">‹ BACK</button>'); b.addEventListener('click', () => { if (screen === s) s.input('back'); }); ui.appendChild(b);
   }
@@ -223,7 +223,7 @@ function startFight(a, b, stage, o = {}) {
   const layers = view.startMatch(match);
   hud.setup(match); hud.show(true); controls.showTouch(true);
   audio.startMusic(st.theme, st.id.length * 97);
-  setScreen({ cls: 'fight', build(root) { root.appendChild(el(`<div class="vsbar"><b>${a.name}</b> vs <b>${b.name}</b><span>${st.name} · ${layers} layers</span></div>`)); setTimeout(() => root.querySelector('.vsbar')?.classList.add('gone'), 2500); }, input(x) { if (x === 'pause') pause(); } });
+  setScreen({ cls: 'fight', usesPause: true, build(root) { root.appendChild(el(`<div class="vsbar"><b>${a.name}</b> vs <b>${b.name}</b><span>${st.name} · ${layers} layers</span></div>`)); setTimeout(() => root.querySelector('.vsbar')?.classList.add('gone'), 2500); }, input(x) { if (x === 'pause') pause(); } });
   paused = false;
 }
 function startArcade(player) {
@@ -262,23 +262,23 @@ function endFight() {
     }
     const L = ladder; match = null; startAttract();
     setScreen({ cls: 'menu', i: 0, build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">CONTINUE?</h1><ul><li class="${this.i === 0 ? 'sel' : ''}">YES</li><li class="${this.i === 1 ? 'sel' : ''}">NO</li></ul></div>`)); },
-      input(a) { if (a === 'up' || a === 'down') { this.i ^= 1; setScreen(this); } if (a === 'ok') { if (this.i === 0) showLadder(); else { ladder = null; setScreen(Menu); } void L; } } });
+      input(a) { if (a === 'back') { ladder = null; setScreen(Menu); return; } if (a === 'up' || a === 'down') { this.i ^= 1; setScreen(this); } if (a === 'ok') { if (this.i === 0) showLadder(); else { ladder = null; setScreen(Menu); } void L; } } });
     return;
   }
   const again = { a: match.f[0].data, b: match.f[1].data, stage: match.stage, p2Human: match.p2Human, training: match.isTraining };
   match = null; startAttract();
   setScreen({ cls: 'menu', i: 0, build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">${w ? w.data.name : 'DRAW'} <span>${w ? 'WINS' : ''}</span></h1><ul>${['REMATCH', 'CHARACTER SELECT', 'MAIN MENU'].map((t, k) => `<li class="${k === this.i ? 'sel' : ''}">${t}</li>`).join('')}</ul></div>`)); },
-    input(a) { if (a === 'up') this.i = (this.i + 2) % 3; if (a === 'down') this.i = (this.i + 1) % 3; if (a === 'ok') { if (this.i === 0) { startFight(ROSTER.find((r) => r.id === again.a.id), ROSTER.find((r) => r.id === again.b.id), again.stage, again); return; } if (this.i === 1) { setScreen(Select(2)); return; } setScreen(Menu); return; } setScreen(this); } });
+    input(a) { if (a === 'back') { setScreen(Menu); return; } if (a === 'up') this.i = (this.i + 2) % 3; if (a === 'down') this.i = (this.i + 1) % 3; if (a === 'ok') { if (this.i === 0) { startFight(ROSTER.find((r) => r.id === again.a.id), ROSTER.find((r) => r.id === again.b.id), again.stage, again); return; } if (this.i === 1) { setScreen(Select(2)); return; } setScreen(Menu); return; } setScreen(this); } });
 }
 function pause() {
   if (!match) return;
   paused = true; audio.stopMusic(); hud.show(false); controls.showTouch(false);
   const me = match.f[0].data;
-  setScreen({ cls: 'menu', i: 0, build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">PAUSED</h1><ul>${['RESUME', 'RESTART', 'QUIT'].map((t, k) => `<li class="${k === this.i ? 'sel' : ''}">${t}</li>`).join('')}</ul>
+  setScreen({ cls: 'menu', usesPause: true, i: 0, build(root) { root.appendChild(el(`<div class="panel left"><h1 class="logo">PAUSED</h1><ul>${['RESUME', 'RESTART', 'QUIT'].map((t, k) => `<li class="${k === this.i ? 'sel' : ''}">${t}</li>`).join('')}</ul>
       <div class="moves"><h3>${me.name} · MOVES</h3>${me.specials.map((s) => `<p><b>${SPECIAL_NAMES[s.name]}</b> ${moveText(s)}</p>`).join('')}<p><b>Uppercut</b> ↓ + HP</p><p><b>Sweep</b> ↓ + HK</p><p><b>Throw</b> → + LP close</p><p><b>Finale</b> ↓↓→ + HP</p></div></div>`)); },
     input(a) {
       if (a === 'up') this.i = (this.i + 2) % 3; if (a === 'down') this.i = (this.i + 1) % 3;
-      if (a === 'back' || a === 'pause' || (a === 'ok' && this.i === 0)) { paused = false; hud.show(true); controls.showTouch(true); audio.startMusic(match.stage.theme, match.stage.id.length * 97); setScreen({ cls: 'fight', build() {}, input(x) { if (x === 'pause') pause(); } }); return; }
+      if (a === 'back' || a === 'pause' || (a === 'ok' && this.i === 0)) { paused = false; hud.show(true); controls.showTouch(true); audio.startMusic(match.stage.theme, match.stage.id.length * 97); setScreen({ cls: 'fight', usesPause: true, build() {}, input(x) { if (x === 'pause') pause(); } }); return; }
       if (a === 'ok' && this.i === 1) { const m = match; startFight(ROSTER.find((r) => r.id === m.f[0].data.id), ROSTER.find((r) => r.id === m.f[1].data.id), m.stage, { p2Human: m.p2Human, training: m.isTraining }); return; }
       if (a === 'ok' && this.i === 2) { hud.show(false); controls.showTouch(false); match = null; ladder = null; startAttract(); setScreen(Menu); return; }
       setScreen(this);
@@ -292,7 +292,11 @@ function loop(now) {
   tick(dt);
 }
 function tick(dt) {
-  for (const a of controls.menu()) { const s = screen; if (s?.input) s.input(a); if (screen !== s) break; } // one press never acts on two screens
+  for (let a of controls.menu()) {
+    const s = screen; if (!s?.input) continue;
+    if (a === 'pause' && !s.usesPause) { if (controls.lastWasEsc) continue; a = 'ok'; } // Start = OK on menus
+    s.input(a); if (screen !== s) break;
+  } // one press never acts on two screens
   const m = match || attract;
   if (!m) return;
   if (!paused) {

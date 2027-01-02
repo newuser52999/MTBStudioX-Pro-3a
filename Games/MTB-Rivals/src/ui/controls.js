@@ -73,6 +73,7 @@ export class Controls {
     const out = [];
     const map = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
       Enter: 'ok', KeyU: 'ok', Space: 'ok', Numpad4: 'ok', Escape: 'back', Backspace: 'back', KeyI: 'back', KeyL: 'bl', KeyO: 'run', TouchLP: 'ok', TouchHP: 'back', TouchBL: 'bl', TouchRUN: 'run', KeyJ: 'lk', KeyK: 'hk', TouchLK: 'lk', TouchHK: 'hk' };
+    this.lastWasEsc = this.menuEdges.includes('Escape');
     for (const c of this.menuEdges) { if (map[c]) out.push(map[c]); if (c === 'Escape' || c === 'TouchPause') out.push('pause'); }
     this.menuEdges = [];
     for (let i = 0; i < 2; i++) {
@@ -81,7 +82,7 @@ export class Controls {
       const edge = bits & ~this.prevPad[i]; this.prevPad[i] = bits;
       if (edge & 1) out.push('up'); if (edge & 2) out.push('down'); if (edge & 4) out.push('left'); if (edge & 8) out.push('right');
       if (edge & 64) out.push('pause');
-      if (edge & (16 | 64)) out.push('ok'); if (edge & 32) out.push('back'); if (edge & 128) out.push('bl');
+      if (edge & 16) out.push('ok'); if (edge & 32) out.push('back'); if (edge & 128) out.push('bl');
     }
     return out;
   }

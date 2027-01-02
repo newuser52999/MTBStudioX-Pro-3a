@@ -208,8 +208,12 @@ test('review: every fighter can perform the Finale (even with a similar special)
 test('review: hitting the dazed loser does nothing; the daze holds', () => {
   const m = koInAir('rook', 'rook');
   run(m, 150); place(m, 0, 85);
+  check(m.f[1].y === 0, 'loser is on the ground within reach (so the hit is a real test)');
   const hp = m.f[1].health;
-  run(m, 1, { dir: 5, held: BTN.HP }); run(m, 30);
+  let hitEvents = 0;
+  m.step([{ dir: 5, held: BTN.HP }, N]);
+  for (let k = 0; k < 30; k++) if (m.step([N, N]).some((e) => e.type === 'hit')) hitEvents++;
+  check(hitEvents === 0, 'no hit registered on the dazed loser');
   check(m.f[1].state === 'dizzy' && m.f[1].health === hp, 'still dazed, no damage: ' + m.f[1].state);
 });
 
@@ -258,13 +262,15 @@ test('review 2: the dazed loser cannot be thrown or command-grabbed', () => {
 });
 
 test('review 2: a Frost Orb hit in the air falls to the ground', () => {
-  const m = fightReady('ixel', 'rook'); place(m, -300, 300);
-  const seq = [2, 3, 6, 6];
-  for (let k = 0; k < seq.length; k++) m.step([{ dir: seq[k], held: k === seq.length - 1 ? BTN.LP : 0 }, N]);
+  const m = fightReady('ixel', 'rook'); place(m, -100, 100);
+  const orb = buildFighterData(byId('ixel')).specials.find((s) => s.name === 'freeze').proj;
+  m.f[1].y = 60; m.f[1].vy = 16; m.f[1].setState('air');   // rival rising in mid-air (the old bug kept rising)
+  m.spawnProjectile(m.f[0], { ...orb, y: 200 }, false);
   let airHit = false;
-  for (let k = 0; k < 160; k++) { const ev = m.step([N, { dir: k < 40 ? 5 : 7, held: 0 }]); if (ev.some((e) => e.type === 'freeze') && m.f[1].y > 0) airHit = true; }
+  for (let k = 0; k < 60 && !airHit; k++) { const ev = m.step([N, N]); if (ev.some((e) => e.type === 'freeze')) airHit = m.f[1].y > 0; }
+  check(airHit, 'the orb hit the rival in the air');
   run(m, 300);
-  check(m.f[1].y === 0, 'landed, y=' + m.f[1].y.toFixed(0) + (airHit ? ' (hit in air)' : ' (grounded hit)'));
+  check(m.f[1].y === 0, 'landed, y=' + m.f[1].y.toFixed(0));
 });
 
 test('review 2: random-input fuzz: nobody floats, nothing breaks (200 matches)', () => {
